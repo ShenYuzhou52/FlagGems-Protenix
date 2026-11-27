@@ -24,6 +24,7 @@ from .fused_moe import (
 )
 from .moe_align_block_size import moe_align_block_size, moe_align_block_size_triton
 from .moe_sum import moe_sum
+from .protenix_pair_masks import protenix_pair_masks
 from .rotary_embedding import apply_rotary_pos_emb
 from .skip_layernorm import skip_layer_norm
 from .sparse_attention import sparse_attn_triton
@@ -38,6 +39,7 @@ __all__ = [
     "moe_align_block_size",
     "moe_align_block_size_triton",
     "moe_sum",
+    "protenix_pair_masks",
     "dispatch_fused_moe_kernel",
     "fused_experts_impl",
     "inplace_fused_experts",

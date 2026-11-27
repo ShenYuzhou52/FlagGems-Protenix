@@ -18,6 +18,8 @@
 
 中文版 | [English](https://github.com/flagos-ai/FlagGems/blob/master/READMEREADME.md)
 
+[在昇腾上通过 FlagGems 使用 torch_npu 原生实现](docs/protenix_torch_npu.md)
+
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
     <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />

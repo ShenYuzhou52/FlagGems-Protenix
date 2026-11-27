@@ -33,6 +33,7 @@ from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from flag_gems.runtime.torch_npu_native import enable_torch_npu
 
 try:
     from flag_gems._version import commit_id as _commit_id
@@ -2398,6 +2399,7 @@ __all__ = [
     "all_registered_keys",
     "all_registered_ops",
     "enable",
+    "enable_torch_npu",
     "flagtune",
     "only_enable",
     "use_gems",

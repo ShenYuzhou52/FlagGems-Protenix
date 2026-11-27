@@ -7,6 +7,23 @@ on the `triattention` branch.
 
 ## Scope
 
+### Ascend 910C
+
+The Ascend fused operator `runtime/backend/_ascend/fused/protenix_pair_masks.py`
+produces the chain, residue and entity equality masks used by Protenix
+`RelativePositionEncoding.generate_relp`. It takes three integer ID vectors,
+reads their original strides and writes three int64 matrices in one Triton launch.
+The Protenix FlagOS runner selects it for supported single-structure inputs.
+Use `PROTENIX_FLAGGEMS_PAIR_MASKS=0` to keep all other operator routes identical
+and run the original mask expressions.
+
+The 910C Protenix image uses FlagGems 5.0.2 and FlagTree 0.5.0+ascend3.2.
+It can load this individual kernel from this checkout with the installed
+runtime. The full checkout's `ascend-cann850` dependencies are listed in
+`pyproject.toml`. To repeat the operator comparison from this checkout with
+the Protenix repository on `PYTHONPATH`, run
+`python experimental_tests/protenix_ascend_pair_masks.py`.
+
 The changes are grouped by the role they play in the Protenix training graph:
 
 - **Attention:** stride-aware SDPA math forward, its autograd path, flash
