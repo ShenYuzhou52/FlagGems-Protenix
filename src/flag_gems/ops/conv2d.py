@@ -434,44 +434,60 @@ class Conv2d(torch.autograd.Function):
             dtype=output_dtype,
         )
 
-        # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-        # BLOCK_CO along the out_c,
-        # one group per cat
-        grid = lambda META: (
-            triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
-            triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
-            groups,
-        )
+        pointwise = False
+        if (
+            runtime.device.vendor_name == "thead"
+            and groups == 1
+            and weight_height == weight_width == 1
+            and stride_height == stride_width == dilation_height == dilation_width == 1
+            and padding_height == padding_width == 0
+        ):
+            from flag_gems.runtime.backend._thead.ops.conv_pointwise import (
+                try_pointwise,
+            )
 
-        if bias is None:
-            bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
-        else:
-            bias_pointer = bias
-        conv2d_forward_kernel[grid](
-            input,
-            weight,
-            output,
-            bias_pointer,
-            in_n,
-            input_height,
-            input_width,
-            out_c,
-            out_height,
-            out_width,
-            *input.stride(),
-            *weight.stride(),
-            *output.stride(),
-            weight_c,
-            weight_height,
-            weight_width,
-            stride_height,
-            stride_width,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-            groups=groups,
-        )
+            pointwise = try_pointwise(orig_input, orig_weight, bias, output)
+        if not pointwise:
+            # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
+            # BLOCK_CO along the out_c,
+            # one group per cat
+            grid = lambda META: (
+                triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
+                triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
+                groups,
+            )
+
+            if bias is None:
+                bias_pointer = torch.zeros(
+                    out_c, device=input.device, dtype=output_dtype
+                )
+            else:
+                bias_pointer = bias
+            conv2d_forward_kernel[grid](
+                input,
+                weight,
+                output,
+                bias_pointer,
+                in_n,
+                input_height,
+                input_width,
+                out_c,
+                out_height,
+                out_width,
+                *input.stride(),
+                *weight.stride(),
+                *output.stride(),
+                weight_c,
+                weight_height,
+                weight_width,
+                stride_height,
+                stride_width,
+                padding_height,
+                padding_width,
+                dilation_height,
+                dilation_width,
+                groups=groups,
+            )
 
         # Save ORIGINAL (unpadded) tensors for backward
         ctx.save_for_backward(orig_weight, orig_input, bias)

@@ -34,9 +34,16 @@ def _round_flat(X, Y, N: tl.constexpr, BLOCK: tl.constexpr):
 
 @gluon.jit
 def _round_transpose(
-    X, Y, M: gl.constexpr, N: gl.constexpr,
-    S0: gl.constexpr, S1: gl.constexpr, S2: gl.constexpr,
-    O0: gl.constexpr, O1: gl.constexpr, O2: gl.constexpr,
+    X,
+    Y,
+    M: gl.constexpr,
+    N: gl.constexpr,
+    S0: gl.constexpr,
+    S1: gl.constexpr,
+    S2: gl.constexpr,
+    O0: gl.constexpr,
+    O1: gl.constexpr,
+    O2: gl.constexpr,
     TILE: gl.constexpr,
 ):
     source_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [1, 4], [0, 1])
@@ -95,14 +102,60 @@ def _layout_spec(shape, strides):
         return None
     outer = 1 - inner
     return (
-        "transpose", shape[inner], shape[2], shape[outer],
-        strides[inner], strides[2], strides[outer],
-        contiguous[inner], 1, contiguous[outer],
+        "transpose",
+        shape[inner],
+        shape[2],
+        shape[outer],
+        strides[inner],
+        strides[2],
+        strides[outer],
+        contiguous[inner],
+        1,
+        contiguous[outer],
     )
 
 
-def _round_dense(x):
-    spec = _layout_spec(tuple(x.shape), tuple(x.stride()))
+@lru_cache(maxsize=256)
+def _bmm_layout_spec(shape, strides):
+    if len(shape) != 3 or len(strides) != 3 or min(shape) < 1:
+        return None
+    dense = _layout_spec(shape, strides)
+    if dense is not None:
+        return dense
+    batch, rows, cols = shape
+    # Grouped channels occupy neighboring words. Each spatial position can
+    # have unused channels after the view, for example one side of a split.
+    if strides[0] != 1 or min(batch, cols) < 32 or rows > 65535:
+        return None
+    spatial = sorted((1, 2), key=lambda dim: strides[dim])
+    minor, major = spatial
+    pitch = strides[minor]
+    occupied = (shape[minor] - 1) * pitch + batch
+    span = (shape[major] - 1) * strides[major] + occupied
+    if not (
+        batch <= pitch <= 4 * batch
+        and strides[major] >= occupied
+        and span <= 2**31
+        and (cols + 63) // 64 <= 65535
+    ):
+        return None
+    return (
+        "transpose",
+        batch,
+        cols,
+        rows,
+        1,
+        strides[2],
+        strides[1],
+        rows * cols,
+        1,
+        cols,
+    )
+
+
+def _round_dense(x, spec=None):
+    if spec is None:
+        spec = _layout_spec(tuple(x.shape), tuple(x.stride()))
     assert spec is not None
     result = empty_full_write(x.shape, dtype=x.dtype, device=x.device)
     if spec[0] == "flat":
@@ -120,28 +173,47 @@ def _round_dense(x):
 def try_layout_bmm(a, b, out, dot_kernel):
     """Return False when the existing operand preparation should be retained."""
     if (
-        not a.is_cuda or not b.is_cuda or a.device != b.device
-        or a.dtype != torch.float32 or b.dtype != torch.float32
-        or a.ndim != 3 or b.ndim != 3
-        or a.shape[0] != b.shape[0] or a.shape[2] != b.shape[1]
+        not a.is_cuda
+        or not b.is_cuda
+        or a.device != b.device
+        or a.dtype != torch.float32
+        or b.dtype != torch.float32
+        or a.ndim != 3
+        or b.ndim != 3
+        or a.shape[0] != b.shape[0]
+        or a.shape[2] != b.shape[1]
         or a.numel() + b.numel() < 2**24
-        or a.is_neg() or b.is_neg()
+        or a.is_neg()
+        or b.is_neg()
     ):
         return False
-    specs = [_layout_spec(tuple(x.shape), tuple(x.stride())) for x in (a, b)]
+    specs = [_bmm_layout_spec(tuple(x.shape), tuple(x.stride())) for x in (a, b)]
     if any(spec is None for spec in specs):
         return False
-    if not any(spec[0] == "transpose" and min(spec[1], spec[2]) >= 32 for spec in specs):
+    if not any(
+        spec[0] == "transpose" and min(spec[1], spec[2]) >= 32 for spec in specs
+    ):
         return False
     batch, rows, reduction = a.shape
     cols = b.shape[2]
     tile_m = 16 if rows < 16 else 32 if rows < 256 else 64
     tile_n = 16 if cols <= 16 else 32 if cols < 256 else 64
     with torch_device_fn.device(a.device):
-        rounded_a, rounded_b = _round_dense(a), _round_dense(b)
+        rounded_a, rounded_b = _round_dense(a, specs[0]), _round_dense(b, specs[1])
         dot_kernel[(triton.cdiv(rows, tile_m), triton.cdiv(cols, tile_n), batch)](
-            rounded_a, rounded_b, out, rows, cols, reduction, batch,
-            *rounded_a.stride(), *rounded_b.stride(), *out.stride(),
-            tile_m, tile_n, 32, num_warps=4,
+            rounded_a,
+            rounded_b,
+            out,
+            rows,
+            cols,
+            reduction,
+            batch,
+            *rounded_a.stride(),
+            *rounded_b.stride(),
+            *out.stride(),
+            tile_m,
+            tile_n,
+            32,
+            num_warps=4,
         )
     return True

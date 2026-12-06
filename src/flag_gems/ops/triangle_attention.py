@@ -30,6 +30,8 @@ _FORWARD_CONFIG = get_heuristic_config("triangle_attention")
 _BF16_QUERY_TILE = _FORWARD_CONFIG["BF16_QUERY_TILE"]
 _BF16_BIAS_ROW_ALIGNMENT = _FORWARD_CONFIG.get("BF16_BIAS_ROW_ALIGNMENT", 0)
 
+_BF16_BIAS_PANELS = _FORWARD_CONFIG.get("BF16_BIAS_PANELS", False)
+
 _PHYSICAL_FORWARD_CALLS = 0
 _PHYSICAL_BACKWARD_CALLS = 0
 _SHAPE_COUNTS: dict[str, int] = {}
@@ -138,6 +140,8 @@ def _streaming_triangle_attention_fwd_ieee_v1(
     pv_allow_tf32: tl.constexpr,
     scale: tl.constexpr,
     bias_row_pitch: tl.constexpr = 0,
+    bias_tags=None,
+    bias_form: tl.constexpr = 0,
 ):
     start_m = tl.program_id(0) * block_m
     h = tl.program_id(1)
@@ -199,15 +203,34 @@ def _streaming_triangle_attention_fwd_ieee_v1(
             mask=valid_n[None, :],
             other=-1.0e9,
         )
-        pitch: tl.constexpr = bias_row_pitch if bias_row_pitch else s_size
-        bias2_base = (b * n_heads + h) * s_size * pitch
-        bias2_offsets = bias2_base + offs_m[:, None] * pitch + offs_n[None, :]
         valid_scores = valid_m[:, None] & valid_n[None, :]
-        bias2 = tl.load(
-            bias2_ptr + bias2_offsets,
-            mask=valid_scores,
-            other=0.0,
-        )
+        if bias_form:
+            panels: tl.constexpr = tl.cdiv(s_size, 32)
+            tile = (
+                (b * n_heads + h) * panels + tl.program_id(0)
+            ) * panels + block_index
+            inner = tl.arange(0, 32)[:, None] * 32 + tl.arange(0, 32)[None, :]
+            if bias_form == 1:
+                compact = True
+            else:
+                compact = tl.load(bias_tags + tile) == 0
+            if compact:
+                high = bias2_ptr.to(tl.pointer_type(tl.uint16)) + tile * 2048
+                upper = tl.load(high + inner).to(tl.uint32)
+                bias2 = (upper << 16).to(tl.float32, bitcast=True)
+            else:
+                bias2 = tl.load(bias2_ptr + tile * 1024 + inner).to(
+                    tl.float32, bitcast=True
+                )
+        else:
+            pitch: tl.constexpr = bias_row_pitch if bias_row_pitch else s_size
+            bias2_base = (b * n_heads + h) * s_size * pitch
+            bias2_offsets = bias2_base + offs_m[:, None] * pitch + offs_n[None, :]
+            bias2 = tl.load(
+                bias2_ptr + bias2_offsets,
+                mask=valid_scores,
+                other=0.0,
+            )
         if bias_seeded_qk:
             # The biases seed the FP32 dot accumulator when this mode is
             # explicitly requested by the caller.
@@ -234,6 +257,90 @@ def _streaming_triangle_attention_fwd_ieee_v1(
         lse_offsets = ((b * n_size + n) * s_size + offs_m) * n_heads + h
         lse = m_i + tl.math.log2(safe_l)
         tl.store(lse_ptr + lse_offsets, lse, mask=valid_m)
+
+
+@triton.jit
+def _triangle_attention_packed_bias_row(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    bias1_ptr,
+    bias2_ptr,
+    out_ptr,
+    lse_ptr,
+    n_size: tl.constexpr,
+    s_size: tl.constexpr,
+    n_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    save_lse: tl.constexpr,
+    bias_seeded_qk: tl.constexpr,
+    qk_allow_tf32: tl.constexpr,
+    pv_allow_tf32: tl.constexpr,
+    scale: tl.constexpr,
+    bias_row_pitch: tl.constexpr,
+    bias_tags,
+    preclassified: tl.constexpr,
+):
+    panels: tl.constexpr = tl.cdiv(s_size, 32)
+    batch = tl.program_id(2) // n_size
+    row = (batch * n_heads + tl.program_id(1)) * panels + tl.program_id(0)
+    if preclassified:
+        rows = tl.num_programs(2) // n_size * n_heads * panels
+        compact = tl.load(bias_tags + rows * panels + row) == 1
+    else:
+        lanes = tl.arange(0, bias_row_pitch)
+        flags = tl.load(bias_tags + row * panels + lanes, lanes < panels, other=0)
+        compact = tl.max(flags.to(tl.int32), 0) == 0
+    if compact:
+        _streaming_triangle_attention_fwd_ieee_v1(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            bias1_ptr,
+            bias2_ptr,
+            out_ptr,
+            lse_ptr,
+            n_size,
+            s_size,
+            n_heads,
+            head_dim,
+            block_m,
+            block_n,
+            save_lse,
+            bias_seeded_qk,
+            qk_allow_tf32,
+            pv_allow_tf32,
+            scale,
+            bias_row_pitch,
+            bias_tags,
+            1,
+        )
+    else:
+        _streaming_triangle_attention_fwd_ieee_v1(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            bias1_ptr,
+            bias2_ptr,
+            out_ptr,
+            lse_ptr,
+            n_size,
+            s_size,
+            n_heads,
+            head_dim,
+            block_m,
+            block_n,
+            save_lse,
+            bias_seeded_qk,
+            qk_allow_tf32,
+            pv_allow_tf32,
+            scale,
+            bias_row_pitch,
+            bias_tags,
+            2,
+        )
 
 
 @triton.jit
@@ -764,7 +871,8 @@ def _streaming_triangle_attention_forward_impl(
     k = k.contiguous()
     v = v.contiguous()
     bias1 = bias1.contiguous()
-    bias2 = bias2.contiguous()
+    if not _BF16_BIAS_PANELS:
+        bias2 = bias2.contiguous()
     b, n, s, h, d = q.shape
     out = torch.empty_like(q)
     lse = (
@@ -787,11 +895,35 @@ def _streaming_triangle_attention_forward_impl(
     # This is an algorithmic ordering choice, not a vendor/device heuristic.
     bias_seeded_qk = True
     bias_pitch = 0
-    if _BF16_BIAS_ROW_ALIGNMENT and q.dtype == torch.bfloat16 and tf32_mode == "none":
-        bias2, bias_pitch = _forward_bias_rows(
-            bias2, n, d, block_n, _BF16_BIAS_ROW_ALIGNMENT
+    bias_kernel = _streaming_triangle_attention_fwd_ieee_v1
+    bias_options = {}
+    packed = None
+    if _BF16_BIAS_PANELS and q.dtype == torch.bfloat16 and tf32_mode == "none":
+        from flag_gems.runtime.backend._thead.ops.triangle_bias import (
+            pack_if_applicable,
         )
-    _streaming_triangle_attention_fwd_ieee_v1[(triton.cdiv(s, block_m), h, b * n)](
+
+        packed = pack_if_applicable(bias2, n, d, block_m)
+    if packed is not None:
+        bias2, flags, panels, summarized = packed
+        bias_pitch = triton.next_power_of_2(panels)
+        if panels < 8:
+            bias_options = {"bias_tags": flags, "bias_form": 2}
+        else:
+            bias_kernel = _triangle_attention_packed_bias_row
+            bias_options = {"bias_tags": flags, "preclassified": summarized}
+    else:
+        if _BF16_BIAS_PANELS:
+            bias2 = bias2.contiguous()
+        if (
+            _BF16_BIAS_ROW_ALIGNMENT
+            and q.dtype == torch.bfloat16
+            and tf32_mode == "none"
+        ):
+            bias2, bias_pitch = _forward_bias_rows(
+                bias2, n, d, block_n, _BF16_BIAS_ROW_ALIGNMENT
+            )
+    bias_kernel[(triton.cdiv(s, block_m), h, b * n)](
         q,
         k,
         v,
@@ -819,6 +951,7 @@ def _streaming_triangle_attention_forward_impl(
             if tf32_mode in {"x3", "pvx3"}
             else int(tf32_mode in {"full", "pv", "qkx3"})
         ),
+        **bias_options,
         num_warps=num_warps,
         num_stages=num_stages,
     )

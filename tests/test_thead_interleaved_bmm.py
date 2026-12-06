@@ -59,13 +59,15 @@ def test_interleaved_bmm(ta, tb, out_api):
     ):
         with patch.object(mod, "try_interleaved_bf16_bmm", return_value=None):
             original = torch.bmm(a, b)
-        with patch.object(mod, "_pack", wraps=mod._pack) as packed:
+        with patch.object(
+            mod, "_multiply_planes", wraps=mod._multiply_planes
+        ) as multiply:
             actual = torch.bmm(a, b, **kwargs)
-            # Each call rearranges both operands for one disjoint batch slice.
-            chunks = [call.args[0].size(0) for call in packed.call_args_list]
+            # Each product consumes both packed operands for one disjoint slice.
+            chunks = [call.args[2].size(0) for call in multiply.call_args_list]
             assert sum(chunks) == batch and min(chunks) > 0 and max(chunks) <= 5
-            for call in packed.call_args_list:
-                lhs, rhs = call.args[2:4]
+            for call in multiply.call_args_list:
+                lhs, rhs = call.args[:2]
                 assert (
                     lhs.numel() + rhs.numel()
                 ) * lhs.element_size() <= mod._WORKSPACE_BYTES
@@ -197,3 +199,57 @@ def test_dense_planes_out_alias_and_fallback(transpose_right):
             ref = torch.bmm(left, right)
         assert torch.bmm(left, right, out=dest) is dest
         assert torch.equal(dest, ref)
+
+
+def test_reduction_layout_padding_and_lane_order():
+    mod = import_module("flag_gems.runtime.backend._thead.ops.bmm_interleaved")
+    batch, m, k, n, padded = 37, 171, 211, 227, 224
+    gen = torch.Generator(device=flag_gems.device).manual_seed(382)
+    a = _matrix(gen, batch, m, k, True)
+    b = _matrix(gen, batch, k, n, False)
+    # Include unusual BF16 payloads and offset channels in both layouts.
+    words = torch.tensor([0, -32768, 1, 32640, -128, 32705, -63], dtype=torch.int16)
+    a[0, 0, :7].view(torch.int16).copy_(words)
+    b[-1, :7, -1].view(torch.int16).copy_(words)
+    lhs = a.new_full((batch, m, padded), 7)
+    rhs = a.new_full((batch, n, padded), 7)
+    left, right = mod._physical_layout(a), mod._physical_layout(b)
+    assert mod._use_reduction_layout(left, right, m, n, k, padded, 2)
+    assert not mod._use_reduction_layout(left, right, m, n, 224, 224, 2)
+    assert not mod._use_reduction_layout(left, right, m, n, 65, 96, 2)
+    assert not mod._use_reduction_layout(None, right, m, n, k, padded, 2)
+    with patch.object(mod, "_WORKSPACE_BYTES", (m + n) * padded * 2 - 1):
+        assert not mod._use_reduction_layout(left, right, m, n, k, padded, 2)
+    mod._pack_reduction_operands[(m + n, (padded + 63) // 64, (batch + 31) // 32)](
+        a, b, lhs, rhs, batch, m, n, k, left[2], right[2], padded, num_warps=4
+    )
+    assert torch.equal(lhs[:, :, :k].cpu().view(torch.int16), a.cpu().view(torch.int16))
+    assert torch.equal(
+        rhs[:, :, :k].cpu().view(torch.int16), b.mT.cpu().view(torch.int16)
+    )
+    assert not lhs[:, :, k:].count_nonzero()
+    assert not rhs[:, :, k:].count_nonzero()
+
+
+@pytest.mark.parametrize("transpose_right", [False, True])
+def test_packed_bmm_last_tile_group(transpose_right):
+    # Five row tiles leave a one-row group; both output axes have a partial tile.
+    gen = torch.Generator(device=flag_gems.device).manual_seed(842)
+    batch, m, k, n = 17, 625, 159, 211
+    a = _matrix(gen, batch, m, k, not transpose_right)
+    b = _matrix(gen, batch, k, n, transpose_right)
+    mod = import_module("flag_gems.runtime.backend._thead.ops.bmm_interleaved")
+    original = mod._multiply_planes
+
+    def prior(*args, reuse_panels=False):
+        return original(*args, reuse_panels=False)
+
+    with flag_gems.use_gems():
+        with patch.object(mod, "_multiply_planes", prior):
+            expected = torch.bmm(a, b)
+        with patch.object(mod, "_multiply_planes", wraps=original) as multiply:
+            actual = torch.bmm(a, b)
+        assert multiply.call_count and all(
+            call.kwargs["reuse_panels"] for call in multiply.call_args_list
+        )
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))

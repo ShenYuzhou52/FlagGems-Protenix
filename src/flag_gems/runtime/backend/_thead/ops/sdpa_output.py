@@ -6,12 +6,9 @@ import triton
 from flag_gems.ops._scaled_dot_product_attention_math import _sdpa_math_kernel
 from flag_gems.runtime import torch_device_fn
 
+from .sdpa_tf32_output import _fits_offset, try_packed_tf32
+
 _MIN_WEIGHT_BYTES = 256 * 1024**2
-
-
-def _fits_offset(tensor):
-    span = sum((dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride()))
-    return max(span, tensor.numel()) < 2**31
 
 
 def _stream_output(query, key, value, scale):
@@ -64,6 +61,12 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
+    if query.dtype == torch.float32:
+        result = try_packed_tf32(
+            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
+        )
+        if result is not None:
+            return result
     tensors = (query, key, value)
     cuda = torch.backends.cuda
     if (

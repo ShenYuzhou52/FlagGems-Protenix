@@ -146,3 +146,64 @@ def test_masked_public_sdpa_matches_fp64(mask_type, mode):
     assert torch.isfinite(result).all()
     assert torch.count_nonzero(result[..., -1, :]) == 0
     assert (result - expected).norm() / expected.norm() < 0.002
+
+
+@pytest.mark.parametrize(
+    ("mask_kind", "scale"), [("none", None), ("boolean", -0.13), ("additive", 0.17)]
+)
+def test_output_sdpa_packs_tf32_strided_inputs(mask_kind, scale, monkeypatch):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    public = import_module("flag_gems.runtime.backend._thead.ops.sdpa_output")
+    packed = import_module("flag_gems.runtime.backend._thead.ops.sdpa_tf32_output")
+    generator = torch.Generator().manual_seed(219)
+    rows, cols, dim, value_dim = 433, 737, 64, 48
+    q, k, v = (
+        torch.randn((2, length, 12, width), generator=generator)
+        .transpose(1, 2)
+        .to(flag_gems.device)
+        for length, width in ((rows, dim), (cols, dim), (cols, value_dim))
+    )
+    mask = None
+    if mask_kind != "none":
+        mask = torch.randn((1, 1, rows, cols), generator=generator)
+        if mask_kind == "boolean":
+            mask = mask > 0
+            mask[:, :, 0] = False
+        else:
+            mask[:, :, 0] = -torch.inf
+            mask[:, :, 1, 0] = torch.inf
+            mask[:, :, 2, 0] = torch.nan
+            mask[:, :, 4] = -torch.inf
+            mask[:, :, 4, 0] = torch.nan
+        mask = mask.to(q.device)
+    # A nonfinite query in a separate row exercises the public mask conversion.
+    q[:, :, 3, 0] = torch.nan
+    attention = torch.nn.functional.scaled_dot_product_attention
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    with torch.no_grad(), flag_gems.use_gems(), sdpa_kernel(SDPBackend.MATH):
+        with patch.object(public, "try_packed_tf32", return_value=None):
+            expected = attention(q, k, v, mask, scale=scale)
+        with patch.object(packed, "_multiply", wraps=packed._multiply) as product:
+            actual = attention(q, k, v, mask, scale=scale)
+            assert product.call_count == 2
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    if mask is not None:
+        assert torch.count_nonzero(actual[:, :, 0]) == 0
+
+    row = 25
+    logits = q[0, 0, row].cpu().double() @ k[0, 0].cpu().double().T
+    logits *= dim**-0.5 if scale is None else scale
+    if mask is not None:
+        bias = mask[0, 0, row].cpu()
+        logits = logits.masked_fill(~bias, -torch.inf) if mask_kind == "boolean" else logits + bias
+    cpu = logits.softmax(-1) @ v[0, 0].cpu().double()
+    assert (actual[0, 0, row].cpu().double() - cpu).norm() / cpu.norm() < 0.004
+
+    if mask_kind == "none":
+        with sdpa_kernel(SDPBackend.MATH):
+            monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+            assert packed.try_packed_tf32(q, k, v, None, 0.0, False, scale, False) is None
+            monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+            with torch.enable_grad():
+                assert packed.try_packed_tf32(q.requires_grad_(), k, v, None, 0.0, False, scale, False) is None

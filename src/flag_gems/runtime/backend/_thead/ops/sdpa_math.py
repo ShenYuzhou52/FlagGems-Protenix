@@ -59,6 +59,11 @@ def _bias_softmax(
 
 
 def _ordered_forward(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
+    from flag_gems.runtime.backend._thead.ops.ordered_global import try_global
+
+    out = try_global(query, key, value, attn_mask, dropout_p, is_causal, scale)
+    if out is not None:
+        return out
     assert dropout_p == 0 and query.dtype == key.dtype == value.dtype == torch.float32
     assert query.ndim == key.ndim == value.ndim and query.ndim in (3, 4)
     batch, heads, rows, dim = query.shape if query.ndim == 4 else (1, *query.shape)

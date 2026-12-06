@@ -15,6 +15,8 @@
 import torch
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 from flag_gems.runtime import torch_device_fn
 
@@ -162,9 +164,148 @@ def _pack(a, b, lhs, rhs, left, right):
     )
 
 
-def _multiply_planes(a, b, out, kernel, depth, tile_n):
+@gluon.jit
+def _pack_reduction_row(
+    src,
+    dst,
+    row,
+    width,
+    depth: gl.constexpr,
+    rows: gl.constexpr,
+    pitch: gl.constexpr,
+    padded: gl.constexpr,
+):
+    # Read adjacent interleaved channels. Exchange lanes on chip so each
+    # outgoing transaction writes adjacent values of the dot product.
+    load_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    store_layout: gl.constexpr = gl.BlockedLayout([2, 1], [32, 1], [1, 4], [0, 1])
+    tile = gl.program_id(1) * 64
+    group = gl.program_id(2) * 32
+    k = tile + gl.arange(0, 64, layout=gl.SliceLayout(1, load_layout))
+    batch = group + gl.arange(0, 32, layout=gl.SliceLayout(0, load_layout))
+    values = gl.load(
+        src + (k[:, None] * rows + row) * pitch + batch[None, :],
+        (k[:, None] < depth) & (batch[None, :] < width),
+        other=0,
+    )
+    values = gl.convert_layout(values, store_layout)
+    k = tile + gl.arange(0, 64, layout=gl.SliceLayout(1, store_layout))
+    batch = group + gl.arange(0, 32, layout=gl.SliceLayout(0, store_layout))
+    gl.store(
+        dst + (batch[None, :] * rows + row) * padded + k[:, None],
+        values,
+        (k[:, None] < padded) & (batch[None, :] < width),
+    )
+
+
+@gluon.jit
+def _pack_reduction_operands(
+    a,
+    b,
+    lhs,
+    rhs,
+    width,
+    m: gl.constexpr,
+    n: gl.constexpr,
+    k: gl.constexpr,
+    lhs_pitch: gl.constexpr,
+    rhs_pitch: gl.constexpr,
+    padded: gl.constexpr,
+):
+    row = gl.program_id(0)
+    if row < m:
+        _pack_reduction_row(a, lhs, row, width, k, m, lhs_pitch, padded)
+    else:
+        _pack_reduction_row(b, rhs, row - m, width, k, n, rhs_pitch, padded)
+
+
+def _use_reduction_layout(left, right, m, n, k, padded, itemsize):
+    # Aligned reductions already use the unmasked dot kernel. On the masked
+    # path, bound both the extra zero lanes and temporary storage per plane.
+    return (
+        left is not None
+        and left[3]
+        and not right[3]
+        and k != padded
+        and 8 * (padded - k) <= k
+        and triton.cdiv(padded, 64) <= 65535
+        and (m + n) * padded * itemsize <= _WORKSPACE_BYTES
+    )
+
+
+@triton.jit
+def _packed_bf16_panels(
+    a,
+    b,
+    out,
+    m: tl.constexpr,
+    n: tl.constexpr,
+    depth: tl.constexpr,
+    a_batch: tl.constexpr,
+    a_row: tl.constexpr,
+    b_batch: tl.constexpr,
+    b_col: tl.constexpr,
+    out_batch: tl.constexpr,
+    out_row: tl.constexpr,
+    height: tl.constexpr,
+    width: tl.constexpr,
+    step: tl.constexpr,
+    group_rows: tl.constexpr,
+):
+    # Adjacent programs use the same right panel across up to four row tiles.
+    pid = tl.program_id(0)
+    batch = tl.program_id(1).to(tl.int64)
+    row_tiles = tl.cdiv(m, height)
+    col_tiles = tl.cdiv(n, width)
+    group_size = group_rows * col_tiles
+    group_start = pid // group_size * group_rows
+    active_rows = tl.minimum(group_rows, row_tiles - group_start)
+    in_group = pid % group_size
+    row = (group_start + in_group % active_rows) * height + tl.arange(0, height)
+    col = in_group // active_rows * width + tl.arange(0, width)
+    # Unused output lanes may read a valid row or column. Only real outputs
+    # are stored. The packing step has already zero-filled the reduction tail.
+    read_row = tl.where(row < m, row, 0) if m % height else row
+    read_col = tl.where(col < n, col, 0) if n % width else col
+    k = tl.arange(0, step)
+    left = a + batch * a_batch + read_row[:, None] * a_row + k[None, :]
+    right = b + batch * b_batch + read_col[None, :] * b_col + k[:, None]
+    acc = tl.zeros((height, width), tl.float32)
+    for _ in range(depth // step):
+        acc += tl.dot(tl.load(left), tl.load(right), allow_tf32=False)
+        left += step
+        right += step
+    dest = out + batch * out_batch + row[:, None] * out_row + col[None, :]
+    tl.store(dest, acc, (row[:, None] < m) & (col[None, :] < n))
+
+
+def _multiply_planes(a, b, out, kernel, depth, tile_n, *, reuse_panels=False):
     batch, m, n = out.shape
     tile_m = 128
+    if reuse_panels:
+        tile_n = 128
+        grid = (triton.cdiv(m, tile_m) * triton.cdiv(n, tile_n), batch)
+        _packed_bf16_panels[grid](
+            a,
+            b,
+            out,
+            m,
+            n,
+            depth,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(2),
+            out.stride(0),
+            out.stride(1),
+            tile_m,
+            tile_n,
+            32,
+            4,
+            num_warps=8,
+            num_stages=3,
+        )
+        return
     kernel[triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), batch](
         a,
         b,
@@ -274,7 +415,12 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
     rhs_shape = right[:2]
     depth = k
     elements = k * n + (m * k if left is not None else 0)
-    if left is not None and right[3] and k % 32:
+    kp = triton.cdiv(k, 32) * 32
+    reduction_layout = _use_reduction_layout(left, right, m, n, k, kp, a.element_size())
+    if reduction_layout:
+        lhs_shape, rhs_shape = (m, kp), (n, kp)
+        elements, depth = (m + n) * kp, kp
+    elif left is not None and right[3] and k % 32:
         mp, kp, np = (triton.cdiv(v, 32) * 32 for v in (m, k, n))
         padded = (mp + np) * kp
         if 4 * padded <= 5 * elements and padded * a.element_size() <= _WORKSPACE_BYTES:
@@ -297,11 +443,20 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         torch._C._overlaps(out, a) or torch._C._overlaps(out, b)
     )
     target = torch.empty_like(out) if aliases else out
-    tile_n = 64 if right[3] else 128
+    rhs_transposed = right[3] or reduction_layout
+    # With both packed inputs contiguous along K, reuse one left tile for
+    # twice as many columns. The specialized loop consumes complete K tiles.
+    reuse_panels = (
+        left is not None
+        and depth > k
+        and rhs_transposed
+        and (reduction_layout or not left[3])
+    )
+    tile_n = 64 if rhs_transposed else 128
     with torch_device_fn.device(a.device):
         lhs = a.new_empty((group, *lhs_shape)) if lhs_shape is not None else None
         rhs = b.new_empty((group, *rhs_shape))
-        y = rhs.mT if right[3] else rhs
+        y = rhs.mT if rhs_transposed else rhs
         for start in range(0, batch, group):
             stop = min(start + group, batch)
             if lhs is None:
@@ -309,9 +464,29 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
                 _pack_right[triton.cdiv(k * n, 64), triton.cdiv(stop - start, 32)](
                     b[start:stop], rhs, stop - start, *right[:3], num_warps=4
                 )
+            elif reduction_layout:
+                width = stop - start
+                grid = (m + n, triton.cdiv(depth, 64), triton.cdiv(width, 32))
+                _pack_reduction_operands[grid](
+                    a[start:stop],
+                    b[start:stop],
+                    lhs,
+                    rhs,
+                    width,
+                    m,
+                    n,
+                    k,
+                    left[2],
+                    right[2],
+                    depth,
+                    num_warps=4,
+                )
+                x = lhs
             else:
                 _pack(a[start:stop], b[start:stop], lhs, rhs, left, right)
                 x = lhs.mT if left[3] else lhs
             dest = target[start:stop]
-            _multiply_planes(x, y, dest, kernel, depth, tile_n)
+            _multiply_planes(
+                x, y, dest, kernel, depth, tile_n, reuse_panels=reuse_panels
+            )
     return out.copy_(target) if aliases else out

@@ -1,6 +1,6 @@
 """Check layout conversion against independent CPU integer RNE, bit for bit."""
+
 import importlib
-import math
 
 import pytest
 import torch
@@ -9,32 +9,62 @@ import flag_gems
 from flag_gems.runtime import device as runtime_device
 
 
-@pytest.mark.bmm
-@pytest.mark.skipif(runtime_device.vendor_name != "thead", reason="PPU operand layout")
-@pytest.mark.parametrize("order", ["contiguous", "batch_fast", "transposed_matrix"])
-@pytest.mark.parametrize("shape", [(33, 65, 127), (64, 127, 255)])
-def test_rne_dense_layout_against_cpu_bits(order, shape):
+def _layout_module():
     project = flag_gems.bmm.__globals__["_project_bmm"]
     prefix = project.__module__.rsplit(".", 1)[0]
-    module = importlib.import_module(prefix + ".bmm_rne_layout")
+    return importlib.import_module(prefix + ".bmm_rne_layout")
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(runtime_device.vendor_name != "thead", reason="PPU operand layout")
+@pytest.mark.parametrize(
+    "order",
+    ["contiguous", "batch_fast", "transposed_matrix", "pitched", "pitched_transposed"],
+)
+@pytest.mark.parametrize("shape", [(33, 65, 127), (64, 127, 255)])
+def test_rne_dense_layout_against_cpu_bits(order, shape):
+    module = _layout_module()
     generator = torch.Generator(device="cpu").manual_seed(20261107)
     cpu = torch.randn(shape, generator=generator)
     special = torch.tensor(
-        [0, -2147483648, 0x3F801000, 0x3F803000, 0x7F800000,
-         -8388608, 0x7FC00001, -4194303, 0x00001000, 0x00003000],
+        [
+            0,
+            -2147483648,
+            0x3F801000,
+            0x3F803000,
+            0x7F800000,
+            -8388608,
+            0x7FC00001,
+            -4194303,
+            0x00001000,
+            0x00003000,
+        ],
         dtype=torch.int32,
     )
-    cpu.view(torch.int32).reshape(-1)[:special.numel()] = special
+    cpu.view(torch.int32).reshape(-1)[: special.numel()] = special
     x = cpu.to(flag_gems.device)
     if order == "batch_fast":
         x = x.permute(1, 2, 0).contiguous().permute(2, 0, 1)
     elif order == "transposed_matrix":
         x = x.transpose(1, 2).contiguous().transpose(1, 2)
     # A nonzero storage offset must not be mistaken for the storage base.
-    storage = torch.empty(math.prod(shape) + 7, device=x.device, dtype=x.dtype)
-    shifted = storage.as_strided(shape, x.stride(), 7)
+    strides = tuple(x.stride())
+    spec = None
+    if order.startswith("pitched"):
+        batch, rows, cols = shape
+        pitch = 2 * batch + 3
+        if order == "pitched_transposed":
+            strides = (1, pitch, rows * pitch + 5)
+        else:
+            strides = (1, cols * pitch + 5, pitch)
+        assert module._layout_spec(shape, strides) is None
+        spec = module._bmm_layout_spec(shape, strides)
+        assert spec is not None and spec[0] == "transpose"
+    size = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+    storage = torch.empty(size + 7, device=x.device, dtype=x.dtype)
+    shifted = storage.as_strided(shape, strides, 7)
     shifted.copy_(x)
-    actual = module._round_dense(shifted).cpu().view(torch.int32)
+    actual = module._round_dense(shifted, spec).cpu().view(torch.int32)
     bits = cpu.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     finite = (bits & 0x7F800000) != 0x7F800000
     rounded = (bits + 0xFFF + ((bits >> 13) & 1)) & 0xFFFFE000
@@ -64,6 +94,57 @@ def test_rne_registered_bmm_out_matches_rollback(transpose_out, monkeypatch):
             expected = torch.bmm(a, b)
             monkeypatch.setenv("FLAG_GEMS_PPU_BMM_LAYOUT_RNE", "1")
             actual = torch.ops.aten.bmm.out(a, b, out=out)
+        assert actual.data_ptr() == out.data_ptr()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(runtime_device.vendor_name != "thead", reason="PPU operand layout")
+@pytest.mark.parametrize(
+    "strides",
+    [
+        (0, 64, 4096),  # repeated batches
+        (1, 31, 4096),  # adjacent batches overlap
+        (1, 64, 2000),  # adjacent matrix planes overlap
+        (1, 160, 9000),  # gaps too wide for the coalesced path
+        (1, 2**29, 64),  # largest address exceeds a 32-bit signed offset
+    ],
+)
+def test_pitched_layout_falls_back(strides):
+    assert _layout_module()._bmm_layout_spec((32, 38, 63), strides) is None
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(runtime_device.vendor_name != "thead", reason="PPU operand layout")
+def test_bmm_with_neighboring_channel_slices(monkeypatch):
+    batch, width, pitch = 65, 365, 137
+    # Both operands share storage, but read disjoint interleaved channels.
+    generator = torch.Generator(device="cpu").manual_seed(381)
+    storage = torch.randn(width, width, pitch, generator=generator).to(flag_gems.device)
+    a = storage[:, :, 3 : batch + 3].permute(2, 0, 1)
+    b = storage[:, :, batch + 3 : 2 * batch + 3].permute(2, 1, 0)
+    out = torch.empty_like(a, memory_format=torch.contiguous_format).transpose(1, 2)
+
+    layout = _layout_module()
+    rounded_inputs = []
+    round_dense = layout._round_dense
+
+    def observe(x, spec=None):
+        rounded_inputs.append(x.data_ptr())
+        return round_dense(x, spec)
+
+    monkeypatch.setattr(layout, "_round_dense", observe)
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with flag_gems.use_gems():
+            monkeypatch.setenv("FLAG_GEMS_PPU_BMM_LAYOUT_RNE", "0")
+            expected = torch.bmm(a, b)
+            monkeypatch.setenv("FLAG_GEMS_PPU_BMM_LAYOUT_RNE", "1")
+            actual = torch.ops.aten.bmm.out(a, b, out=out)
+        assert rounded_inputs == [a.data_ptr(), b.data_ptr()]
         assert actual.data_ptr() == out.data_ptr()
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
     finally:

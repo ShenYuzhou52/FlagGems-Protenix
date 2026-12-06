@@ -5,13 +5,22 @@ from flag_gems.ops.tf32_precision import tf32_enabled_for_active_module
 from flag_gems.runtime import torch_device_fn
 
 
+def fits_short_reduction(m, n, k):
+    # One 32-wide dot and one 16-column output tile per row block. With at
+    # least 128 independent blocks the PPU can parallelize over rows alone.
+    if not (0 < k <= 32 and 0 < n <= 16 and m >= 128 * 128):
+        return False
+    # Include the masked row lanes and the final split's masked K lanes.
+    return (m + 127) * max(k, n) + 64 < 2**31
+
+
 def ieee_narrow_tiles(m, n, k, ak, bn):
     if ak != 1:
         return None
     if k == 256 and n == 16 and 56_000 <= m <= 65_536:
         return (64 if bn == 1 else 128, 16)
-    if k == 16 and n in (4, 16) and 225_000 <= m <= 327_680:
-        return (64 if bn == 1 else 128, 16)
+    if fits_short_reduction(m, n, k):
+        return (128, 16)
     return None
 
 
@@ -19,7 +28,7 @@ def try_inline_split(a, b, out, m, n, k, parts, kernel):
     """Finish short ordered split-K products in registers on the PPU."""
     narrow = (
         (k == 256 and n == 16 and 56_000 <= m <= 65_536)
-        or (k == 16 and n in (4, 16) and 225_000 <= m <= 327_680)
+        or fits_short_reduction(m, n, k)
         or (k == 128 and n == 16 and 2560 <= m <= 10_240)
     )
     square = k == n == 128 and 128 <= m <= 8192

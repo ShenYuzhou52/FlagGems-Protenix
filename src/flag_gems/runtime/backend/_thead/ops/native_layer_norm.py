@@ -33,8 +33,9 @@ def tiled_norm(
     centered = values - row_mean[:, None]
     variance = tl.sum(tl.where(valid, centered * centered, 0.0), 1) / width
     inv_std = tl.math.rsqrt(variance + eps)
-    tl.store(mean + row, row_mean, mask=row < rows)
-    tl.store(rstd + row, inv_std, mask=row < rows)
+    if mean is not None:
+        tl.store(mean + row, row_mean, mask=row < rows)
+        tl.store(rstd + row, inv_std, mask=row < rows)
     if weight is None:
         scale = 1.0
     else:
@@ -47,7 +48,7 @@ def tiled_norm(
     tl.store(out + offset, result, mask=valid)
 
 
-def try_row_norm(x, shape, weight, bias, eps):
+def try_row_norm(x, shape, weight, bias, eps, *, output_only=False):
     if (
         x.dtype not in (torch.float32, torch.bfloat16)
         or not x.is_cuda
@@ -83,9 +84,11 @@ def try_row_norm(x, shape, weight, bias, eps):
         else:
             warps = 1
     y = torch.empty_like(x)
-    stat_shape = (*x.shape[:-1], 1)
-    mean = torch.empty(stat_shape, dtype=x.dtype, device=x.device)
-    rstd = torch.empty_like(mean)
+    mean = rstd = None
+    if not output_only:
+        stat_shape = (*x.shape[:-1], 1)
+        mean = torch.empty(stat_shape, dtype=x.dtype, device=x.device)
+        rstd = torch.empty_like(mean)
     with torch_device_fn.device(x.device):
         tiled_norm[(triton.cdiv(rows, row_tile),)](
             x,
@@ -102,7 +105,19 @@ def try_row_norm(x, shape, weight, bias, eps):
             num_warps=warps,
             num_stages=1,
         )
-    return y, mean, rstd
+    return y if output_only else (y, mean, rstd)
+
+
+def try_output_norm(x, shape, weight, bias, eps):
+    """Normalize PPU rows when the caller needs only the output and no autograd state."""
+    if torch.is_grad_enabled() or torch.autograd.forward_ad._current_level >= 0:
+        return None
+    if torch._C._are_functorch_transforms_active() or any(
+        type(t) not in (torch.Tensor, torch.nn.Parameter) or t.has_names()
+        for t in (x, weight, bias) if t is not None
+    ):
+        return None
+    return try_row_norm(x, shape, weight, bias, eps, output_only=True)
 
 
 def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
