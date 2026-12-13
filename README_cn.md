@@ -16,7 +16,7 @@
 
 [<img width="2182" height="602" alt="github+banner-20260130" src="https://github.com/flagos-ai/FlagGems/blob/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
 
-中文版 | [English](https://github.com/flagos-ai/FlagGems/blob/master/READMEREADME.md)
+中文版 | [English](./README.md) | [昇腾 910C 后端与迁移说明](./docs/ascend_910c.md)
 
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">

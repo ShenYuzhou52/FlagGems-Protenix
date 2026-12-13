@@ -2365,6 +2365,13 @@ def only_enable(
           known ops, the function warns and returns without registering.
     """
     include_ops = resolve_user_setting(include, "include")
+    if vendor_name == "ascend" and include_ops and isinstance(include_ops, (tuple, list, set)):
+        from .runtime.backend._ascend.registration import register_selected
+
+        include_ops = register_selected(lib, include_ops, record)
+        if not include_ops:
+            setup_flaggems_logging(path=path, record=record, once=once)
+            return
     if not include_ops:
         warnings.warn(
             "only_enable failed: No include entries resolved from list or yaml."

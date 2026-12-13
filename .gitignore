@@ -47,3 +47,6 @@ docs/benchmark/
 # Packaging build outputs (packaging/{debian,rpm} helpers)
 debian-packages/
 rpm-packages/
+
+# Device-specific 910C artifacts stay outside version control.
+/src/flag_gems/runtime/backend/_ascend/native/lib/

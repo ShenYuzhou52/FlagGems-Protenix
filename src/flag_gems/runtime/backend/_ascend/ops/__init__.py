@@ -155,6 +155,7 @@ from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .segment_reduce import _segment_reduce_backward, _segment_reduce_backward_out
 from .select_backward import select_backward
 from .select_scatter import select_scatter
+from .sigmoid import sigmoid
 from .silu import silu, silu_
 from .slice_scatter import slice_scatter
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
@@ -169,6 +170,7 @@ from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triu import triu
+from .unfold_backward import unfold_backward
 from .unique import _unique2
 from .unique_dim import unique_dim
 from .unsafe_index import unsafe_index
@@ -379,6 +381,7 @@ __all__ = [
     "scatter_reduce_out",
     "select_backward",
     "select_scatter",
+    "sigmoid",
     "silu",
     "silu_",
     "slice_scatter",
@@ -400,6 +403,7 @@ __all__ = [
     "triangular_solve",
     "triangular_solve_out",
     "triu",
+    "unfold_backward",
     "unique_dim",
     "unsafe_index",
     "unsafe_index_put",

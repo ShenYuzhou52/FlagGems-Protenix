@@ -1,0 +1,10 @@
+{
+  "general_bmm_queue.so": "5f745979a2297977fc1cd73115b299f0776af838935a72719a95c4f33a243621",
+  "general_norm_host.so": "6b162e5a10a8d3231ed0d235fe4563e61c23fc87ff162731708e79c00d4ce189",
+  "general_softmax_host.so": "a95481808e86cacb1c5482c06788363a468ace07876d14dcfb7ff3151e08bb97",
+  "libtriangle_general.so": "c3f67414034fe2928931059b0dc05043b684398feabb4e77275025227d2970b0",
+  "linear_dispatch.so": "9c1e1191ec5e29da6942df633e53f93aec15204fff0113a4d518f17651749437",
+  "locality_vector.o": "86ae64431a617c0cbc3d1b13d5d6e1881763abcbcadd4c9b53218aa1d6dc2f9f",
+  "locality_vector_host.so": "84c00ff6b4f76860e1e23b6d0803de5550a37b06e5ee236a7b867bc4b4122e0e",
+  "train_foreach_dispatch.so": "6ce4648e4aa699637a7085566a1187de0d7d05d25236d041936cf55d2fb3d5f4"
+}
