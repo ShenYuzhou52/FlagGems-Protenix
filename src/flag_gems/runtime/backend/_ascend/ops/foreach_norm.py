@@ -63,9 +63,25 @@ def install(lib, record):
                         output[i] = norm
                     grouped += len(members)
         if delegated:
-            others = native.call_boxed(
-                keys, [self[i] for i in delegated], ord, dtype=dtype
-            )
+            tail = [self[i] for i in delegated]
+            partial = None
+            if (
+                len(tail) >= 128
+                and not torch.is_grad_enabled()
+                and hasattr(torch.ops.flag_gems_ascend, "partial_norms")
+            ):
+                partial = torch.ops.flag_gems_ascend.partial_norms(tail)
+            if partial is not None:
+                from .train_reduce import _gems_l2_finalize
+
+                with torch.npu.device(partial.device):
+                    final = torch.empty(
+                        len(tail), device=partial.device, dtype=torch.float32
+                    )
+                    _gems_l2_finalize[(48,)](partial, final, len(tail))
+                    others = final.unbind()
+            else:
+                others = native.call_boxed(keys, tail, ord, dtype=dtype)
             for i, norm in zip(delegated, others):
                 output[i] = norm
         if record:

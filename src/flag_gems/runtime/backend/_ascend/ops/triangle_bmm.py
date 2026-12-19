@@ -171,6 +171,7 @@ class TriangleBmm:
         self.compilers = {}
         self.plans = {}
         self.direct = {}
+        self.square = {}
         self.lock = RLock()
 
     def plan(self, packed, count):
@@ -214,9 +215,9 @@ class TriangleBmm:
         # Private generator leaves the application's sampling stream untouched.
         rng = torch.Generator(device=device).manual_seed(17)
         options = {"device": device, "dtype": torch.float32, "generator": rng}
-        q = torch.randn(count, heads, m, d, **options)
-        k = torch.randn(count, heads, pitch, d, **options)
-        v = torch.randn(count, heads, pitch, d, **options)
+        q = torch.ops.aten.randn.generator((count, heads, m, d), **options)
+        k = torch.ops.aten.randn.generator((count, heads, pitch, d), **options)
+        v = torch.ops.aten.randn.generator((count, heads, pitch, d), **options)
         scores = q.new_empty((count, heads, m, pitch))
         out = torch.empty_like(q)
         qk = _choose(compiler, self.native, q, k.transpose(-1, -2), scores, True)

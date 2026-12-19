@@ -110,9 +110,11 @@ __aicore__ inline void compute(GM_ADDR a, GM_ADDR b, GM_ADDR y, uint32_t size,
 }
 }
 
-extern "C" __global__ __aicore__ void gems_locality_vector(
+// Direct ccec builds must match the 56-byte Arguments layout used by the
+// host dispatcher, including the reserved overflow status pointer.
+extern "C" __global__ __aicore__ void gems_locality_vector_0(
     GM_ADDR a, GM_ADDR b, GM_ADDR y, uint32_t size, uint32_t periodA,
-    uint32_t periodB, float scalar, uint32_t op) {
+    uint32_t periodB, float scalar, uint32_t op, GM_ADDR overflowStatus) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if (op == 0) compute<0>(a, b, y, size, periodA, periodB, scalar);
     if (op == 1) compute<1>(a, b, y, size, periodA, periodB, scalar);
@@ -126,3 +128,7 @@ extern "C" __global__ __aicore__ void gems_locality_vector(
     if (op == 9) compute<9>(a, b, y, size, periodA, periodB, scalar);
     if (op == 10) compute<10>(a, b, y, size, periodA, periodB, scalar);
 }
+
+// AscendCL needs the AIV kernel type when loading the standalone ELF.
+static const uint32_t aivInfo[2]
+    __attribute__((used, section(".ascend.meta.gems_locality_vector_0"))) = {0x40001, 3};

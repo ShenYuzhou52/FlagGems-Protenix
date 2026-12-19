@@ -2303,6 +2303,27 @@ def enable(
     """
     global current_work_registrar
     exclude_ops = resolve_user_setting(unused, "exclude")
+    if vendor_name == "ascend":
+        from .runtime.backend._ascend.registration import (
+            protenix_defaults,
+            register_selected,
+        )
+
+        routes = protenix_defaults(exclude_ops)
+        if routes is not None:
+            # Group owners register their own overloads. An empty include
+            # list means "all" to GeneralOpRegistrar, so handle it here.
+            remaining = register_selected(lib, routes, record, automatic=True)
+            current_work_registrar = registrar(
+                _FULL_CONFIG if remaining else (),
+                user_include_ops=remaining,
+                user_exclude_ops=[],
+                cpp_patched_ops=list(set(aten_patch_list)),
+                full_config_by_func=FULL_CONFIG_BY_FUNC,
+                lib=lib,
+            )
+            setup_flaggems_logging(path=path, record=record, once=once)
+            return
     current_work_registrar = registrar(
         _FULL_CONFIG,
         user_include_ops=[],
@@ -2365,7 +2386,11 @@ def only_enable(
           known ops, the function warns and returns without registering.
     """
     include_ops = resolve_user_setting(include, "include")
-    if vendor_name == "ascend" and include_ops and isinstance(include_ops, (tuple, list, set)):
+    if (
+        vendor_name == "ascend"
+        and include_ops
+        and isinstance(include_ops, (tuple, list, set))
+    ):
         from .runtime.backend._ascend.registration import register_selected
 
         include_ops = register_selected(lib, include_ops, record)

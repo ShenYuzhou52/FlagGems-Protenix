@@ -76,10 +76,11 @@ def _select(router, normalize, device, batch, heads, m, d):
     rng = torch.Generator(device=device).manual_seed(29)
     options = {"device": device, "dtype": torch.float32, "generator": rng}
     inputs = tuple(
-        torch.randn(batch, m, heads, d, **options).transpose(1, 2) for _ in range(3)
+        torch.ops.aten.randn.generator((batch, m, heads, d), **options).transpose(1, 2)
+        for _ in range(3)
     )
-    mask = torch.randn(batch, 1, 1, m, **options)
-    bias = torch.randn(1, heads, m, m, **options)
+    mask = torch.ops.aten.randn.generator((batch, 1, 1, m), **options)
+    bias = torch.ops.aten.randn.generator((1, heads, m, m), **options)
     q, k, v = inputs
     scores = q.new_empty((batch, heads, m, pitch))
     out = q.new_empty(q.shape)

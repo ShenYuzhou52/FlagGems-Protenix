@@ -34,6 +34,16 @@ def install(owner):
                 # Scalars remain runtime arguments. Tensor dimensions are compilation probes.
                 columns = triton.next_power_of_2(width)
                 tile = min(32, 4096 // columns)
+                # For dense power-of-two rows there are no masked columns.
+                # Two 4096-element blocks fit the vector scratch budget.
+                if (
+                    not sliced
+                    and width == columns
+                    and 64 <= width <= 256
+                    and affine
+                    and not shift
+                ):
+                    tile = 8192 // width
                 x = torch.zeros((3, 17, width), dtype=torch.float32, device="npu")
                 weight = torch.ones(width, dtype=x.dtype, device=x.device)
                 out = torch.empty_like(x)

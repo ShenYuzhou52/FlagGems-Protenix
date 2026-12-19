@@ -42,7 +42,7 @@ def _compatible_adam_lists(params, first, denom, steps):
     return _disjoint(intervals)
 
 
-def install(lib, include, record):
+def install(lib, include, record, *, training=False):
     logger = logging.getLogger("flag_gems.ascend_train_foreach")
     if "protenix_batched_updates" in include:
         import ctypes
@@ -52,6 +52,22 @@ def install(lib, include, record):
             raise ValueError(
                 "The C++ and Python batch routes register the same ATen operators"
             )
+        try:
+            vectors = (
+                ctypes.CDLL(str(native_path("vector_train.so"))) if training else None
+            )
+        except FileNotFoundError:
+            vectors = None
+        if hasattr(vectors, "enable_vector_lists") and hasattr(
+            torch.ops.flag_gems_ascend, "partial_norms"
+        ):
+            vectors.enable_vector_lists.restype = ctypes.c_char_p
+            vectors.disable_vector_lists.restype = None
+            error = vectors.enable_vector_lists()
+            if error:
+                raise RuntimeError(error.decode())
+            weakref.finalize(lib, vectors.disable_vector_lists)
+            return [op for op in include if op != "protenix_batched_updates"]
         path = native_path("train_foreach_dispatch.so")
         backend = ctypes.CDLL(str(path))
         backend.install_batched_updates.restype = ctypes.c_char_p

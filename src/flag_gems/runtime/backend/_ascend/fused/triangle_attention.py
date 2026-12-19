@@ -58,7 +58,7 @@ def _window_attention(packed, mask, bias, block, normalize, bmm=None):
     return out
 
 
-def install(owner, record, use_ascendc, pack_inputs=False):
+def install(owner, record, use_ascendc, pack_inputs=False, *, auto_bmm=False):
     from protenix.model.triangular.layers import _triangle_reference
 
     if not hasattr(torch.ops.protenix_triangle, "attention"):
@@ -76,9 +76,11 @@ def install(owner, record, use_ascendc, pack_inputs=False):
         if pack_inputs:
             from .pack_qkv import try_pack
 
-            if os.getenv("FLAG_GEMS_ASCEND_TRIANGLE_BMM") == "auto":
+            mode = os.getenv("FLAG_GEMS_ASCEND_TRIANGLE_BMM")
+            if mode == "auto" or (mode is None and auto_bmm):
                 from ..ops.triangle_bmm import TriangleBmm
                 from .triangle_direct import try_direct
+                from .triangle_square import try_square
 
                 bmm = TriangleBmm(_native_product)
     lib = torch.library.Library("protenix_triangle", "IMPL", "PrivateUse1")
@@ -107,7 +109,9 @@ def install(owner, record, use_ascendc, pack_inputs=False):
         plan = None
         if use_ascendc:
             if bmm is not None:
-                result = try_direct(bmm, normalize, query, key, value, mask, bias)
+                result = try_square(bmm, normalize, query, key, value, mask, bias)
+                if result is None:
+                    result = try_direct(bmm, normalize, query, key, value, mask, bias)
                 if result is not None:
                     return result
             padding = (-query.shape[2]) % 8

@@ -2,6 +2,29 @@
 
 这个工作目录基于 FlagGems `protenix` 分支的 `d369ff6bdb`。新代码在 [`runtime/backend/_ascend`](../src/flag_gems/runtime/backend/_ascend) 内维护。历史 v20 快照保留原样，旧的 `build_mentor_eager.py` 仅用于复现历史目录。请勿用它重复修改本仓库。
 
+## 一次启用 Protenix 的 910C 算子
+
+在当前 Protenix 启动器中，910C 源码模式的 common eager 训练默认由每个 worker 调用一次 `flag_gems.enable()`。显式传入算子清单时仍调用 `only_enable`。独立程序可在选定 NPU、导入 Protenix 训练器后直接调用同一 API。两种方式择一。
+
+```sh
+# 从 FlagGems-910C 根目录配置现有启动器
+export BASE_DEVICE=npu PROTENIX_FLAGGEMS_STACK=source
+export PROTENIX_FLAGGEMS_ROOT="$PWD"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export PROTENIX_COMMON_EAGER=1
+export TORCH_COMPILE_DISABLE=1 PROTENIX_CUDA_GRAPH=0 PROTENIX_ASCEND_DENOISE_GRAPH=0
+export TASK_QUEUE_ENABLE=1
+# 纯训练部署可直接从干净检出编译，无需恢复 v20 归档
+python tools/build_ascend_products.py --training
+```
+
+在同一环境中进入 Protenix 根目录，使用 `python -m runner.flagos train` 和常规训练参数。默认训练不设置 `PROTENIX_FLAGGEMS`、`FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE`、`PROTENIX_EAGER_INFERENCE_MODE` 或 `PROTENIX_TRIANGLE_TWO_BIAS`。旧容器启动脚本若预先注入 `torch_npu`，请先清除该覆盖。训练构建输出至 `native/lib`，或输出至显式指定的 `FLAG_GEMS_ASCEND_LIB_DIR`。训练向量库同时导出通用接口，干净构建时 `locality_vector_host.so` 指向该库。仅训练构建不包含推理专用库。推理仍需下文完整安装，并在导入三角层之前设置 `PROTENIX_FLAGGEMS=all PROTENIX_TRIANGLE_TWO_BIAS=1`。
+
+- **生效范围**。设备名为 `Ascend910_9382`，且进程已导入 `protenix` 或设置了 `PROTENIX_COMMON_EAGER=1`，`enable()` 才启用下面的专用组合。其他进程保留原有注册行为。在该组合中，`all` 表示后端针对 Protenix 选择的算子集合。通用注册器只接收剩余的标准入口，避免重复覆盖。
+- **推理**。注册矩阵乘、均值、散射、共享行索引、线性层和 BMM、向量组、行归一化、安全 Softmax、去噪 SDPA。检测到 `protenix_triangle::attention` 时再启用打包 QKV 和 QK、PV 自动选核。标准 ATen 接口看不到分开传入的 mask 和 bias，三角融合继续使用模型已有的双偏置接口。未定义该接口时保留模型原有路径。
+- **训练**。注册 `unfold_backward`、分组范数和批量参数更新。旧启动脚本可用 `FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1` 只装推理组，设为 `0` 只装训练组。未设置时，若 `runner.train` 或 `__main__` 暴露 `AF3Trainer`，且未启用 eager 推理标志或双偏置算子，默认在训练组上增加向量、线性及 BMM 组。有配套库时还接管 FP32 `matmul` 及其一阶反向。完整编译后，训练扩展还接入独立 `mm`、保存统计量的 LayerNorm、Sigmoid 反向和跨步向量运算。推理 Softmax 和散射保留原实现。其余未标记进程仍尝试注册两组。只通过 `torch.is_grad_enabled()` 无法在初始化时判断进程用途。混合进程可显式选组，复现 D4 单用途进程时保留原分组设置。
+- **回退和验证**。缺少某组的二进制文件时跳过该组并记录警告。排除某组的成员（例如 `flag_gems.enable(unused=["bmm"])`）会跳过整个对应组。显式的 `only_enable` 继续严格检查依赖，适合消融。先检查 INFO 日志中的 `Ascend 910C enable routes`，再用设备轨迹核对实际命中的核。注册成功本身不能说明接入率。
+
 ## 从哪里读代码
 
 ```text
@@ -9,7 +32,7 @@ PyTorch ATen
   └─ FlagGems
      ├─ SpecOpRegistrar → _ascend/ops/__init__.py
      │                    └─ sigmoid、unfold_backward 等标准入口
-     └─ only_enable → _ascend/registration.py
+     └─ enable / only_enable → _ascend/registration.py
                      ├─ ops/       成组注册、按条件选择实现、原生回退
                      ├─ fused/     QKV 打包、三角注意力、双偏置归一化
                      └─ native/    C++ 调度、Ascend C 源码、运行库路径
@@ -46,7 +69,7 @@ PyTorch ATen
 
 可在 `only_enable` 的列表中追加 `ascend_shared_rows`。该选择项只加速无梯度的连续 FP32 三维输入 `x[:, ids]`。原生索引在紧凑的行号表上处理负索引和边界，Triton 按行连续读取特征。两者在当前流内执行。普通的 `index` 注册方式保持不变。此路线不缓存用户的索引数据。
 
-本轮测量使用以下选择项。模型使用 FP32 eager，关闭 graph、torch.compile、HF32 和设备专用条件缓存。训练选择项不变。
+以下为旧版 `only_enable` 分块实验的选择项。模型使用 FP32 eager，关闭 graph、torch.compile、HF32 和设备专用条件缓存。训练选择项不变。
 
 ```sh
 export PROTENIX_TRIANGLE_TWO_BIAS=1
@@ -63,12 +86,76 @@ export PROTENIX_FLAGGEMS=mm,bmm,mean,scatter_add_,protenix_triangle_packed_qkv,p
 export FLAG_GEMS_ASCEND_TRIANGLE_BMM=auto
 ```
 
-未设置该变量时沿用原生 QK 和 PV。自动模式使用同一 910C 后端的 `general_bmm_queue.so`、CANN 静态编译工具和 Triton。只影响无梯度 FP32 三角注意力，不全局替换 `aten::matmul`。首次遇到新布局需要编译并同步测速，适合重复推理。该过程要求 eager 模式，不能在捕图期间执行。
+显式 `only_enable` 未设置该变量时沿用原生 QK 和 PV。新 `enable()` 的三角组默认自动选核，显式设置 `FLAG_GEMS_ASCEND_TRIANGLE_BMM=native` 可关闭选核。自动模式使用同一 910C 后端的 `general_bmm_queue.so`、CANN 静态编译工具和 Triton。只影响无梯度 FP32 三角注意力，不全局替换 `aten::matmul`。首次遇到新布局需要编译并同步测速，适合重复推理。该过程要求 eager 模式，不能在捕图期间执行。
 
 - [矩阵乘](../src/flag_gems/runtime/backend/_ascend/ops/triangle_bmm.py)按设备、窗口数、头数、查询行数、头宽和补齐宽度缓存执行函数。输入必须是对齐的连续打包结果。QK 直接读转置步长，PV 读取概率矩阵。两次乘法都使用调用方的输出空间。对超出临时存储预算或不符合布局要求的输入保留原路径。
 - 首次用独立随机数生成器构造相同布局的 FP32 输入，分别比较原生、CANN 源码静态核、两种 Triton 分块。与原生输出逐值一致、六轮交错计时中至少五轮胜出且耗时中位数降低超过 2% 才进入候选。主块和尾块独立选择。缓存不保留模型输入或输出，重新启动进程会重新测速。
 - [单块核](../src/flag_gems/runtime/backend/_ascend/fused/triangle_direct.py)对一个 128 行块内能容纳的交错布局直接读 Q/K/V。另测含打包和归一化的完整注意力段，达到相同标准才省略打包。头宽支持 32 和 48。选择不依赖输入文件名、测例编号或模型张量内容。
 - 设备轨迹中的 `_triangle_bmm_fp32`、`_triangle_direct_qk`、`_triangle_direct_pv` 属于 Triton。`gems_src_bmm_v2_*` 是 FlagGems 从 CANN 源码生成的静态核。原生 ACLNN 回退单独统计。日志中的打包选核为中间结果，出现 `direct=True` 时以直接读取路径为准。
+
+### 长序列的双轴对齐和选核
+
+长序列建议在启动进程前设置 `TASK_QUEUE_ENABLE=1`。模式 2 下，若原路径没有分块且校验需要至少 1 GiB 分数缓冲区，直接保留原路径。实测模式 2 在大工作区下可能预热成功而后续迭代显存不足。
+
+当启用三角矩阵乘自动选核时，[对齐路径](../src/flag_gems/runtime/backend/_ascend/fused/triangle_square.py)为多窗口、8 头、头宽 32 的 FP32 推理增加一个候选。旧分块路径及其 QK、PV 选核继续作为对照。两条路径按同一顺序计算 QK、加 mask、加共享偏置、整行 Softmax、PV。
+
+- [打包核](../src/flag_gems/runtime/backend/_ascend/fused/pack_qkv.py)在原有一次搬运中把 Q、K、V 的行数同时向上补齐到 128 的倍数。新增向量填零，额外键的 mask 设为负无穷，额外偏置填零。新查询行独立计算，PV 后裁掉并返回连续输出。原有打包默认仍保留真实 Q 行数。
+- 长度在 192 至 1536、至少 64 个窗口时才考虑对齐。长度小于 512 时每轴最多补 25%，按 128 对齐超过预算时再尝试按 64 对齐。其余长度最多补 20%。根据 112 MiB 分数缓存预算求块长。至少分得两个窗口，每个打包张量上限为 640 MiB，整块校验分数矩阵上限为 4 GiB。这些上限分别约束单个张量，不代表总显存。
+- 首次在对应设备上用私有随机数生成器构造相同布局，要求完整输出与原路径逐值一致。再交错计时六轮，包含打包、偏置整理、矩阵乘、片上偏置复用、裁剪和输出整理。至少五轮更快且中位时间节省超过 3% 才启用。未通过时保留原路径。按设备和张量形状缓存选择，不保留模型输入或调优缓冲区。使用大块完整参考矩阵校验后，首次选核结束会释放空闲显存缓存。
+- 日志 `Square tile` 记录实测决定。`previous` 保留原始分块，`candidate` 使用双轴对齐和原生矩阵乘，`queued` 由 [C++ 循环](../src/flag_gems/runtime/backend/_ascend/native/window_loop.cpp)在当前流依次提交静态 QK、AscendC 归一化、静态 PV。完整块和尾块各自编译，循环复用同一份分数缓冲区。只有最后一种的两个静态乘法计入 `gems_src_bmm_v2_`。命中数会受窗口块长影响，需结合设备时间和端到端耗时解释。
+
+### 对齐窗口内的向量流水
+
+[窗口调度](../src/flag_gems/runtime/backend/_ascend/native/window_loop.cpp)沿用 FP32 QK 和 PV 核。中间的[归一化核](../src/flag_gems/runtime/backend/_ascend/native/triangle_pipe.cpp)只处理真实查询行，仍在完整的补齐键宽上计算。每个头的一组查询行加载一次偏置，保留在 UB 中，最多供 16 个窗口共享。输入队列先搬入下一个窗口的分数和掩码，向量指令对当前窗口先加掩码、再加偏置、最后做 Softmax，输出队列将概率写回原分数区。最后一轮只排空队列。
+
+```text
+QK → 当前窗口块的显存分数区
+        ↓ MTE2 读下一窗口的分数和掩码
+    双缓冲输入 → Vector 加掩码、加共享偏置、整行 Softmax
+        ↑                          ↓
+    UB 中的偏置块                 双缓冲输出
+                                   ↓ MTE3 写回同一显存分数区
+                                  PV → 裁掉补齐的查询行
+```
+
+按每块最多 6144 个 FP32 分数选择行数。输入、输出各有两块，偏置用一块，另有两行掩码及 32 KiB 计算空间。在 1536 列上界内，这些缓冲区合计不超过 168 KiB。对齐的键宽是 64 的倍数，可用连续搬运。只跳过最终被裁掉的查询，PV 逐行计算，不会把这些行混入真实输出。QK、归一化与 PV 仍有流内依赖，分数区仍在显存，不能据此推断矩阵乘和向量单元同时运行。
+
+安装后重新执行 `python tools/build_ascend_products.py`，构建 `triangle_pipe.o` 和带新入口的 `window_loop.so`。缺少新产物时保留原有候选。首次遇到一种布局时，使用独立随机输入，只有完整输出逐值一致的候选才进入计时。新候选还需比下一个可用方案快至少 2%，并在六轮中赢下至少五轮。选择只缓存执行计划，日志显示 `selected=pipeline` 时，需结合轨迹中的 `gems_triangle_pipe_0` 核对实际命中。
+
+`TASK_QUEUE_ENABLE=1 python tools/check_triangle_pipeline.py` 可在非默认流上对比旧版与新版本。检查有限掩码、负无穷掩码、交错偏置、尾块、输出一致性以及完整注意力段的十轮交错耗时。
+
+### 训练矩阵乘和梯度布局
+
+[训练分派器](../src/flag_gems/runtime/backend/_ascend/native/train_product.cpp)只注册 PrivateUse1，保留 PyTorch 的自动微分记录。排除 `matmul` 或 `matmul_backward` 即跳过整组。前向 AD、非 FP32、不支持的布局和编译失败的描述符走原分派。一阶反向根据梯度掩码只计算所需的输出。
+
+- 输入前缀展平为行，末维作为归约轴。线性层使用转置权重时，直接按参数存储顺序计算 `dYᵀ X`，用转置步长把结果返回给自动微分，减少梯度累积前的布局复制。
+- [Triton 批量乘](../src/flag_gems/runtime/backend/_ascend/ops/head_product.py)由批次、头、行列的真实步长计算地址。梯度用交换步长表达转置。只处理无批次广播的三维或四维稠密布局，每个张量最多 48 Mi 个元素，最窄矩阵轴为 16 至 64。禁用 TF32。当前热路径使用 Ascend Triton 3.5 的三个指针参数，仅接受无需工作区和同步锁的混合核。
+- 向量组对有梯度的非原位加、减、乘及保留布局的克隆开放。原位运算仍使用原有梯度保护。自动微分的回调与设备二进制和注册一起释放。
+
+### 保留五维格式的三维注意力视图
+
+五维输入沿批次和头维展平为三维时，可以继续带有 `ACL_FORMAT_NCDHW` 标记。该标记对应未分块的基础格式。批量乘使用三维视图的实际形状与步长，在满足原先对齐、设备和稠密无重叠条件时接受这种布局。推理向量组也接受这一布局。保留分块存储、其他数据类型和不满足约束的输入原有回退。
+
+### 训练扩展和跨步读取
+
+默认 `flag_gems.enable()` 在识别出训练器、矩阵乘与向量组均可用时追加 `ascend_train_extensions`。排除 `mm`、`sigmoid_backward`、`layer_norm` 或 `native_layer_norm` 会一并关闭该扩展。推理与训练都可接入 `matmul`，推理的独立 `mm` 沿用已有注册。
+
+- [行运算](../src/flag_gems/runtime/backend/_ascend/ops/strided_rows.py)根据最多五维的真实步长读取交错输入，无需预先转置。推理一般使用末轴连续的输入，另有受布局和别名检查保护的偏置累加与切片写入。训练支持有限广播，根据最内层步长缩小每块行数。跨度、类型、布局或 Triton 启动参数不满足要求时回退。
+- 对连续的 FP32 输入，训练 LayerNorm 逐行求均值和方差，保存均值与标准差倒数。一阶反向按行重建标准化值，直接写入输入梯度。各核心独立累加权重和偏置梯度，第二个核按列归约，避免跨核原子累加。Softmax 反向在片上完成梯度与概率的行内点积。SiLU 和 Sigmoid 反向直接计算导数与上游梯度的乘积。形状、输出掩码或梯度模式不满足时回退。
+- 在项目训练回归中使用 `OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1`、`TASK_QUEUE_ENABLE=1`。同时启用 Protenix 侧的数据分组、置换批处理和显存缓存复用。线程设置由训练启动器传入，FlagGems 不修改全局线程数。共享机器上可通过 torch_npu 的 CPU_AFFINITY_CONF 为训练进程指定可用的 CPU 核范围。本轮单卡容器只看到一个逻辑设备，按宿主机拓扑划出同一 NUMA 节点的一段核。换机需重新选择可用范围。
+- 更新后请重新执行 `python tools/build_ascend_products.py`。已安装的旧动态库可能没有扩展符号。性能和接入率须用实际设备任务和单独的端到端计时验证。
+
+### 训练列表算子和向量流水
+
+[训练归约](../src/flag_gems/runtime/backend/_ascend/ops/train_reduce.py)同时处理按列求和、分块转置、转置后乘和分段 L2 范数。常见的等长小梯度仍沿用分组范数。剩下的连续 FP32 梯度足够多时，每个张量按 2048 元素分段求平方和，最后对各核部分和归约并开方。
+
+[批量更新](../src/flag_gems/runtime/backend/_ascend/native/gradient_lists.h)在原有 ATen 列表入口处理裁剪、权重衰减、矩估计、开方、分母缩放、加 epsilon 和参数更新。仅在无梯度模式处理 256 至 4096 项的同设备连续 FP32 列表。先检查所有布局、读写区间和标量，任一项不匹配时整批回退。裁剪系数留在设备上。每次调用提交一个队列命令，在当前流中按张量启动计算核。未合并 Adam 算法步骤，未调整优化器超参数。
+
+这会改变原生分组更新的任务粒度。用设备轨迹统计实际接入率时，需同时给出自定义任务数、总数、耗时占比及去掉列表更新后的占比。单独计时比较完整训练步骤，避免用发核数量推断速度。
+
+[向量预取](../src/flag_gems/runtime/backend/_ascend/native/prefetch_vector.cpp)在单流内按 4096 个 FP32 元素分块，双缓冲在计算前发出下一块的读取，队列依赖负责读后使用和写完再复用。对满足对齐条件的等长张量，训练使用 64 Ki 至 8 Mi 个元素，推理扩展到 32 Mi 个元素。覆盖单位系数加法、乘法、SiLU、Sigmoid 和复制。广播与其他大小仍走原来的向量实现。计时能比较方案开销，确认具体指令并发度还需要流水线计数器。
+
+推理的交错注意力偏置通过 [Triton 行核](../src/flag_gems/runtime/backend/_ascend/ops/strided_rows.py)成块读取，片上交换头和键维，跨样本复用同一偏置块，再写回连续分数。按设备、数据类型、步长和缓冲区大小选路。此处沿用 eager 执行。切片复制在首次编译时也使用按目标行距分配的试跑缓冲区，避免把带间距的输出写入仅按元素数分配的连续张量。
 
 ## 运行库和复现
 
@@ -99,11 +186,54 @@ python tools/check_ascend_sdpa.py
 
 - 连续三维、头宽 32、同形状偏置时，Triton 在新生成的分数缓冲区中合并偏置和安全 Softmax。全屏蔽行输出零。非对齐缓冲区使用已有偏置和 Softmax 路径。
 - 头宽 48 的四维自注意力支持连续 Q、按序列交错的 K/V 和跨批广播的头维连续偏置。跳过单位缩放，沿用原生偏置加法和 FlagGems 安全 Softmax。
-- 不满足分派条件时调用注册前的 SDPA。训练不选择该组。去掉 `ascend_unit_sdpa` 可恢复原有推理路径。
+- 不满足分派条件时调用注册前的 SDPA。仅训练的配置不选择该组。用 `enable(unused=["ascend_unit_sdpa"])` 或从显式清单去掉该组可恢复原有推理路径。
 
-本轮推理还在进程启动前配置 `TASK_QUEUE_ENABLE=2` 和 `PROTENIX_EAGER_INFERENCE_MODE=1`。前者由 torch_npu 读取，后者使配套 Protenix 的 `InferenceRunner.predict` 使用 `torch.inference_mode()`。如果下游需要在梯度计算中复用推理张量，请关闭后者。两项都独立于注意力分派。模型侧不启用 graph、torch.compile 或条件缓存。
+旧版 D4 推理还在进程启动前配置 `TASK_QUEUE_ENABLE=2` 和 `PROTENIX_EAGER_INFERENCE_MODE=1`。前者由 torch_npu 读取，后者使配套 Protenix 的 `InferenceRunner.predict` 使用 `torch.inference_mode()`。如果下游需要在梯度计算中复用推理张量，请关闭后者。两项都独立于注意力分派。模型侧不启用 graph、torch.compile 或条件缓存。
+
+### QK 输出列对齐
+
+在[方阵选核](../src/flag_gems/runtime/backend/_ascend/fused/triangle_square.py)已有的形状和显存检查之后，若分数矩阵列数 P 是 64 的奇数倍，可额外比较 rectangular。该候选仅把 K 的行数补到 P + 64。QK 写出宽度为 P + 64 的分数，向量核按行跳过多出的 64 列。掩码、共享偏置、Softmax 和 PV 仍用原宽度 P，最后裁去补齐查询。
+
+分数和概率使用分离缓冲区。每次处理的窗口数减半，临时分数与概率的总字节数相对原单缓冲区至多扩大到 1 + 32/P 倍。K 的打包区另计。完整段输出需逐值匹配，交错计时需同时通过原有的收益和胜出次数检查。缺少新目标文件时保留原候选。打包和归一化核的实现见 [pack_qkv.py](../src/flag_gems/runtime/backend/_ascend/fused/pack_qkv.py) 和 [triangle_pipe.cpp](../src/flag_gems/runtime/backend/_ascend/native/triangle_pipe.cpp)。
+
+### 去噪与 CPU 调度
+
+仅有缩放权重的连续 FP32 LayerNorm 在宽度为 64 至 256 的二次幂时使用 8192 元素分块。每行的归约宽度和顺序保持不变。训练和切片路径各自沿用原有实现。
+
+推理时，非连续但无重叠且占据连续存储的 FP32 视图可以直接在原存储区执行标量 `div_`。只处理对齐的标准格式、普通浮点除数或 CPU 浮点零维张量。切片有孔洞、开启梯度或除数不满足条件时回退。连续 FP32 向量的推理预取上限扩大至 32 Mi 个元素。
+
+配套 Protenix 可选编译 `scripts/build_eager_token.py`。密集去噪块由 C++ 逐次调用标准 ATen 接口，FlagGems 仍通过 `enable()` 接管底层算子。每次重新读取参数、计算 bias 和两次条件归一化，不捕图，不保留上一步的输出。训练、带前向钩子的模块、局部注意力、显式缓存及不兼容布局保留 Python 入口。单纯安装 FlagGems 不会修改模型或编译这个前端。
+
+在两仓库已配置好 Python 导入路径的 910C 环境中，可在 Protenix 根目录执行以下命令。先安装匹配版本的 PyTorch、torch_npu 和 FlagGems 运行库。在使用其他 PyTorch ABI 时要重新编译。
+
+```sh
+python scripts/build_eager_token.py
+python scripts/build_alignment_rows.py
+python -m scripts.check_alignment_rows
+LAYERNORM_TYPE=torch BASE_DEVICE=npu PROTENIX_COMMON_EAGER=1 PROTENIX_EAGER_INFERENCE_MODE=1 FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1 TASK_QUEUE_ENABLE=1 python -m scripts.check_eager_token
+```
+
+可选 CPU 扩展 `_alignment_rows` 使用已有查找表，逐行扫描一次同时写入编码和缺失计数。列数由原始首行决定，补零和截断规则保持不变。缺少扩展时调用原 NumPy 实现。
+
+CPU 绑核在启动器配置。根据机器可用 CPU 列表为每个进程分配独立的 CPU 集合。示例测试采用 6 个相邻逻辑 CPU、2 个 OpenMP 线程和 1 个 OpenBLAS 线程。绑定范围和线程数应随主机拓扑实测。
 
 ## 验证
+
+在安装历史运行库后，可在目标 910C 容器内追加构建。沿用当前 torch、torch_npu 和 CANN 的 ABI。缺少可选库时保留原有路径。静态形状第一次出现时有编译开销，预热与稳态计时应分开报告。
+
+```bash
+python tools/build_ascend_products.py
+python tools/check_ascend_products.py
+python tools/check_strided_rows.py
+python tools/check_training_rows.py
+PROTENIX_EAGER_INFERENCE_MODE=1 python tools/check_gradient_lists.py
+python tools/check_prefetch_vector.py
+python tools/check_flat_heads.py
+TASK_QUEUE_ENABLE=1 python tools/check_triangle_square.py
+TASK_QUEUE_ENABLE=1 python tools/check_triangle_pipeline.py
+TASK_QUEUE_ENABLE=1 python tools/check_wide.py
+PROTENIX_COMMON_EAGER=1 PROTENIX_EAGER_INFERENCE_MODE=1 FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1 TASK_QUEUE_ENABLE=1 python tools/check_dense_div.py
+```
 
 在仓库根目录运行以下检查。注册测试使用模拟模块，验证选择项、冲突、缺库行为和向通用注册器传递的名称。
 
@@ -121,6 +251,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 python tools/check_ascend_910c.py
 python tools/check_ascend_inference.py
 python tools/check_triangle_bmm.py
+python tools/check_triangle_square.py
 ```
 
 设备检查核对标准导出来源，并将 Sigmoid、Unfold 反向、LayerNorm 和 Safe Softmax 的输出与 CPU 参考比较。数值通过仍需结合设备轨迹判断实际命中情况。历史 v20 的计时、精度和覆盖率不能直接当作本目录的实测结果。
@@ -128,3 +259,5 @@ python tools/check_triangle_bmm.py
 `check_ascend_inference.py` 在非默认流上检查整行索引、负索引、重复索引及回退，逐值比较四种宽度下的分块和整块注意力，打印同步计时。整块对照需要能容纳完整的 FP32 分数矩阵。
 
 `check_triangle_bmm.py` 在非默认流上验证打包、补齐、交错读取、候选输出和缓存复用，核对选核前后的设备随机状态，并列出各实现的热态调用时间与最大绝对误差。
+
+`check_triangle_square.py` 验证显存预算回退、补齐后的三个张量、非默认流、随机状态、带掩码的完整注意力输出及热态耗时。被数值校验拒绝的候选也会打印误差。
