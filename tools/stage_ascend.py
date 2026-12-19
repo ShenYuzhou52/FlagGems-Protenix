@@ -6,9 +6,11 @@ import json
 import tarfile
 from pathlib import Path
 
-NATIVE = (
-    Path(__file__).resolve().parents[1] / "src/flag_gems/runtime/backend/_ascend/native"
-)
+if __package__:
+    from .ascend import NATIVE, library_dir
+else:
+    from ascend import NATIVE, library_dir
+
 TRAIN = "train_foreach_dispatch.so"
 
 
@@ -52,6 +54,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--training-library", type=Path, help="train-foreach-cpp.tgz or matching .so"
     )
-    parser.add_argument("--destination", type=Path, default=NATIVE / "lib")
+    parser.add_argument("--destination", type=Path, default=library_dir())
     args = parser.parse_args()
     stage(args.runtime, args.training_library, args.destination)

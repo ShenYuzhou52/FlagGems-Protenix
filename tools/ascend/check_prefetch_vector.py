@@ -14,7 +14,7 @@ def check():
     torch.npu.set_device(0)
     driver.set_active(NPUDriver())
     from flag_gems.runtime.backend._ascend.native import native_path
-    from flag_gems.runtime.backend._ascend.ops.acl_loader import _check, _runtime
+    from flag_gems.runtime.backend._ascend.native.acl_loader import _check, _runtime
     from flag_gems.runtime.backend._ascend.ops.locality_vector import _load
 
     torch.empty(1, device="npu")

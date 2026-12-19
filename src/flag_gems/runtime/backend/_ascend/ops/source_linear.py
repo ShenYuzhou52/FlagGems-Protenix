@@ -1,22 +1,16 @@
 """Compile and cache FP32 linear kernels for arbitrary supported input dimensions."""
 
 import ctypes
-import fcntl
-import hashlib
-import json
 import logging
-import os
-import subprocess
-import sys
 import weakref
-from pathlib import Path
 from threading import RLock
 
 import torch
 import torch_npu  # noqa: F401 - register torch.npu
 
 from ..native import native_path
-from .acl_loader import _check, _runtime
+from ..native.acl_loader import _check, _runtime
+from .gemm_utils import compiled_gemm, gemm_cache
 
 logger = logging.getLogger(__name__)
 _compile_type = ctypes.CFUNCTYPE(
@@ -25,7 +19,6 @@ _compile_type = ctypes.CFUNCTYPE(
 
 
 def install(owner):
-    root = Path(__file__).parent
     device = torch.npu.current_device()
     if torch.npu.get_device_name(device) != "Ascend910_9382":
         return
@@ -41,14 +34,7 @@ def install(owner):
     library.enable_linear.argtypes = [ctypes.c_int]
     library.enable_linear.restype = ctypes.c_char_p
     library.disable_linear.argtypes = []
-    source = root / "source_gemm"
-    digest = hashlib.sha256()
-    for file in sorted(source.glob("*.py")):
-        digest.update(file.name.encode())
-        digest.update(file.read_bytes())
-    cache = Path(os.environ.get("FLAGGEMS_CACHE_DIR", Path.home() / ".cache/flag_gems"))
-    cache = cache / "source-linear" / digest.hexdigest()[:20]
-    cache.mkdir(parents=True, exist_ok=True)
+    cache = gemm_cache("source-linear")
     lock = RLock()
     handles = []
     failed = set()
@@ -58,32 +44,9 @@ def install(owner):
         with lock:
             if key in failed:
                 return 1
-            work = cache / ("%d-%d-%d-%d" % key)
-            work.mkdir(exist_ok=True)
             try:
-                with (work / "compile.lock").open("a") as guard:
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    metadata = work / "entry.json"
-                    if not metadata.exists():
-                        command = [
-                            sys.executable,
-                            str(source / "source_linear_compile.py"),
-                            str(work),
-                            "1",
-                            str(m),
-                            str(k),
-                            str(n),
-                            "0",
-                            "1",
-                        ]
-                        if bias:
-                            command.append("--bias")
-                        with (work / "compile.log").open("w") as log:
-                            subprocess.run(command, check=True, stdout=log, stderr=log)
-                    entry = json.loads(metadata.read_text())
-                    obj = work / entry["file"]
-                    if hashlib.sha256(obj.read_bytes()).hexdigest() != entry["sha256"]:
-                        raise RuntimeError("Source GEMM binary checksum mismatch")
+                spec = (1, m, k, n, 0, 1)
+                with compiled_gemm(cache, key, spec, bias=bias) as (obj, entry):
                     binary, function = ctypes.c_void_p(), ctypes.c_void_p()
                     with torch.npu.device(device):
                         _check(

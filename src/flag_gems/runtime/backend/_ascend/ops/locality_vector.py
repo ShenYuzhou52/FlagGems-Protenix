@@ -9,7 +9,7 @@ import torch
 import torch_npu  # noqa: F401 - register torch.npu
 
 from ..native import native_path
-from .acl_loader import _check, _runtime
+from ..native.acl_loader import _check, _runtime
 
 
 @lru_cache(None)

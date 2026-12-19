@@ -19,7 +19,7 @@ def check(batch, rows):
         square_tile,
     )
     from flag_gems.runtime.backend._ascend.fused.window_loop import window_plan
-    from flag_gems.runtime.backend._ascend.ops.triangle_bmm import TriangleBmm
+    from flag_gems.runtime.backend._ascend.ops.bmm_fp32 import TriangleBmm
 
     router = TriangleBmm(_native_product)
     pitch, block = square_tile(batch, 8, rows, 32)

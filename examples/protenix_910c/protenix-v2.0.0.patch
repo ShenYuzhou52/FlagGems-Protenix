@@ -467,51 +467,11 @@ index 6fe454205642ba96002d84fc1f953f1cb6b3d369..8db89850a5613ff43914a5fe31cdce14
              d_residue = torch.clip(
                  input=residue_index[..., :, None]
                  - residue_index[..., None, :]
-diff --git a/protenix/model/modules/primitives.py b/protenix/model/modules/primitives.py
-index 11912808123500a5c938d05613ebfa74d8c57de0..5e6f9b4841ea141db7fc865cb86744a45f875970 100644
---- a/protenix/model/modules/primitives.py
-+++ b/protenix/model/modules/primitives.py
-@@ -13,6 +13,7 @@
- # limitations under the License.
-
- import math
-+import os
- from functools import partial
- from typing import Any, Optional, Union
-
-@@ -29,6 +30,8 @@ from protenix.model.utils import (
-     reshape_at_dim,
- )
-
-+USE_ASCEND_FUSED_GATES = os.environ.get("PROTENIX_ASCEND_FUSED_GATES") == "1"
-+
-
- class Linear(nn.Linear):
-     """Linear module with customized initialization.
-@@ -133,6 +136,10 @@ class AdaptiveLayerNorm(nn.Module):
-         """
-         a = self.layernorm_a(a)
-         s = self.layernorm_s(s)
-+        if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
-+            from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
-+
-+            return gated_update(a, self.linear_s(s), self.linear_nobias_s(s))
-         a = torch.sigmoid(self.linear_s(s)) * a + self.linear_nobias_s(s)
-         return a
-
 diff --git a/protenix/model/modules/transformer.py b/protenix/model/modules/transformer.py
-index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b3305e13b4d 100644
+index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a94cd6c47a402f7ff772192a61669c969131ecc8 100644
 --- a/protenix/model/modules/transformer.py
 +++ b/protenix/model/modules/transformer.py
-@@ -20,6 +20,7 @@ import torch.nn as nn
- import torch.nn.functional as F
-
- from protenix.model.modules.primitives import (
-+    USE_ASCEND_FUSED_GATES,
-     AdaptiveLayerNorm,
-     Attention,
-     BiasInitLinear,
-@@ -156,6 +157,9 @@ class AttentionPairBias(nn.Module):
+@@ -156,6 +156,9 @@ class AttentionPairBias(nn.Module):
          )
          return q
 
@@ -521,7 +481,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
      def standard_multihead_attention(
          self,
          q: torch.Tensor,
-@@ -188,10 +192,7 @@ class AttentionPairBias(nn.Module):
+@@ -188,10 +191,7 @@ class AttentionPairBias(nn.Module):
              ]
              bias = F.conv2d(z, weight)
          else:
@@ -533,7 +493,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
 
          # Line 11: Multi-head attention with attention bias & gating (and optionally local attention)
          q = self.attention(q_x=q, kv_x=kv, attn_bias=bias, inplace_safe=inplace_safe)
-@@ -208,6 +209,7 @@ class AttentionPairBias(nn.Module):
+@@ -208,6 +208,7 @@ class AttentionPairBias(nn.Module):
          inplace_safe: bool = False,
          chunk_size: Optional[int] = None,
          enable_efficient_fusion: bool = False,
@@ -541,7 +501,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
      ) -> torch.Tensor:
          """Details are given in local_forward and standard_forward"""
          # Input projections
-@@ -235,6 +237,9 @@ class AttentionPairBias(nn.Module):
+@@ -235,6 +236,9 @@ class AttentionPairBias(nn.Module):
                  inplace_safe=inplace_safe,
                  chunk_size=chunk_size,
              )
@@ -551,20 +511,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
          else:
              a = self.standard_multihead_attention(
                  a,
-@@ -246,7 +251,11 @@ class AttentionPairBias(nn.Module):
-
-         # Output projection (from adaLN-Zero [27])
-         if self.has_s:
--            if inplace_safe:
-+            if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
-+                from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
-+
-+                a = gated_update(a, self.linear_a_last(s), inplace=inplace_safe)
-+            elif inplace_safe:
-                 a *= torch.sigmoid(self.linear_a_last(s))
-             else:
-                 a = torch.sigmoid(self.linear_a_last(s)) * a
-@@ -310,6 +319,7 @@ class DiffusionTransformerBlock(nn.Module):
+@@ -310,6 +314,7 @@ class DiffusionTransformerBlock(nn.Module):
          inplace_safe: bool = False,
          chunk_size: Optional[int] = None,
          enable_efficient_fusion: bool = False,
@@ -572,7 +519,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
          """
          Args:
-@@ -331,6 +341,21 @@ class DiffusionTransformerBlock(nn.Module):
+@@ -331,6 +336,20 @@ class DiffusionTransformerBlock(nn.Module):
                  - s: the single embedding [..., N, c_s]
                  - z: the pair embedding
          """
@@ -581,7 +528,6 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
 +            and n_keys is None
 +            and pair_bias is None
 +            and not enable_efficient_fusion
-+            and not USE_ASCEND_FUSED_GATES
 +            and a.device.type == "npu"
 +            and torch.is_inference_mode_enabled()
 +        ):
@@ -594,7 +540,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
          attn_out = self.drop_path(
              self.attention_pair_bias(
                  a=a,
-@@ -341,6 +366,7 @@ class DiffusionTransformerBlock(nn.Module):
+@@ -341,6 +360,7 @@ class DiffusionTransformerBlock(nn.Module):
                  inplace_safe=inplace_safe,
                  chunk_size=chunk_size,
                  enable_efficient_fusion=enable_efficient_fusion,
@@ -602,7 +548,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
              )
          )
          if inplace_safe:
-@@ -434,6 +460,7 @@ class DiffusionTransformer(nn.Module):
+@@ -434,6 +454,7 @@ class DiffusionTransformer(nn.Module):
          inplace_safe: bool = False,
          chunk_size: Optional[int] = None,
          enable_efficient_fusion: bool = False,
@@ -610,7 +556,7 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
      ) -> torch.Tensor:
          """
                  Args:
-@@ -458,6 +485,13 @@ class DiffusionTransformer(nn.Module):
+@@ -458,6 +479,13 @@ class DiffusionTransformer(nn.Module):
              chunk_size=chunk_size,
              enable_efficient_fusion=enable_efficient_fusion,
          )
@@ -624,17 +570,6 @@ index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b33
          blocks_per_ckpt = self.blocks_per_ckpt
          if not torch.is_grad_enabled():
              blocks_per_ckpt = None
-@@ -590,6 +624,10 @@ class ConditionedTransitionBlock(nn.Module):
-         a = self.adaln(a, s)
-         b = F.silu((self.linear_nobias_a1(a))) * self.linear_nobias_a2(a)
-         # Output projection (from adaLN-Zero [27])
-+        if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
-+            from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
-+
-+            return gated_update(self.linear_nobias_b(b), self.linear_s(s))
-         a = torch.sigmoid(self.linear_s(s)) * self.linear_nobias_b(b)
-         return a
-
 diff --git a/protenix/model/protenix.py b/protenix/model/protenix.py
 index ed1b5d3fe85f53d3160f5cfdee36bcd2a1ad5899..f6e48f844d419d5643615c17180b333aa5dcc0b9 100644
 --- a/protenix/model/protenix.py
@@ -700,98 +635,10 @@ index d4ff17a07008e4aee854876689e617fdd350b914..f8c2fd2a39a251b82d1fe60220f66de7
      """
      Standard multi-head attention using AlphaFold's default layer
 diff --git a/protenix/model/triangular/triangular.py b/protenix/model/triangular/triangular.py
-index 69dffd3fa6ae0d16b6c6247ee60aa670e76650cc..55e0c2a9d90e3230e8c2cb5951397622d2b5e2f9 100644
+index 69dffd3fa6ae0d16b6c6247ee60aa670e76650cc..ed946049fdca94b32fd761c285261d25c87c1146 100644
 --- a/protenix/model/triangular/triangular.py
 +++ b/protenix/model/triangular/triangular.py
-@@ -14,6 +14,7 @@
- # Copyright 2021 AlQuraishi Laboratory
-
-
-+import os
- from abc import ABC, abstractmethod
- from functools import partial, partialmethod
- from typing import List, Optional
-@@ -196,6 +197,32 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
-             self.c_z, self.c_hidden, bias=False, init="gating"
-         )
-
-+    def _unmasked_fp32_update(self, z: torch.Tensor, inplace_safe: bool, with_add: bool):
-+        norm = self.layer_norm_in(z)
-+        if inplace_safe:
-+            from flag_gems.runtime.backend._ascend.fused.triangle_gate_layout import pack_unmasked_pair
-+
-+            # All five bias-free projections consume the same normalized pair.
-+            # Read the current weights every call, including after a checkpoint load.
-+            weights = torch.cat((self.linear_a_g.weight, self.linear_b_g.weight, self.linear_g.weight,
-+                                 self.linear_a_p.weight, self.linear_b_p.weight))
-+            projected = nn.functional.linear(norm, weights)
-+            gates, values = projected.split((3 * self.c_hidden, 2 * self.c_hidden), dim=-1)
-+            gate_a, gate_b, output_gate = self.sigmoid(gates).chunk(3, dim=-1)
-+            value_a, value_b = values.chunk(2, dim=-1)
-+            a, b = pack_unmasked_pair(gate_a, value_a, gate_b, value_b)
-+            left, right = (a, b.transpose(1, 2)) if self._outgoing else (a.transpose(1, 2), b)
-+            product = torch.bmm(left, right).permute(1, 2, 0)
-+        else:
-+            a = self.sigmoid(self.linear_a_g(norm)) * self.linear_a_p(norm)
-+            b = self.sigmoid(self.linear_b_g(norm)) * self.linear_b_p(norm)
-+            product = self._combine_projections(a, b)
-+            output_gate = self.sigmoid(self.linear_g(norm))
-+        update = self.linear_z(self.layer_norm_out(product)) * output_gate
-+        if inplace_safe:
-+            return z.add_(update) if with_add else z.copy_(update)
-+        return update
-+
-     def _inference_forward(
-         self,
-         z: torch.Tensor,
-@@ -517,6 +544,46 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
-             else:
-                 return z
-         elif (triangle_multiplicative == "torch") or (self.c_z != self.c_hidden):
-+            layout = os.environ.get("PROTENIX_TRIANGLE_GATE_LAYOUT") if z.device.type == "npu" else None
-+            if (layout == "3" and mask is None and z.dtype == torch.float32
-+                    and (not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") == torch.float32)
-+                    and (not inplace_safe or (z.shape == (76, 76, 128) and self.c_hidden == 128
-+                         and not torch.is_grad_enabled()
-+                         and _inplace_chunk_size is not None and _inplace_chunk_size >= z.shape[0]))):
-+                return self._unmasked_fp32_update(z, inplace_safe, _add_with_inplace)
-+            if (self._outgoing and z.device.type == "npu"
-+                    and layout in ("1", "2")
-+                    and z.shape == (76, 76, 128) and self.c_hidden == 128
-+                    and z.dtype == torch.float32
-+                    and (not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") == torch.float32)
-+                    and (mask is None or (
-+                        not inplace_safe and mask.shape == z.shape[:2] and mask.is_contiguous()
-+                        and mask.dtype in (torch.bool, torch.float32) and not mask.requires_grad))
-+                    and (not inplace_safe or (not torch.is_grad_enabled()
-+                         and _inplace_chunk_size is not None and _inplace_chunk_size >= z.shape[0]))):
-+                from flag_gems.runtime.backend._ascend.fused.triangle_gate_layout import (
-+                    pack_unmasked_pair,
-+                    triangle_gate_layout,
-+                )
-+
-+                norm = self.layer_norm_in(z)
-+                if layout == "2" and inplace_safe and mask is None:
-+                    a, b = pack_unmasked_pair(
-+                        self.sigmoid(self.linear_a_g(norm)), self.linear_a_p(norm),
-+                        self.sigmoid(self.linear_b_g(norm)), self.linear_b_p(norm),
-+                    )
-+                else:
-+                    pair_mask = z.new_ones((*z.shape[:2], 1)) if mask is None else mask.unsqueeze(-1)
-+                    a = triangle_gate_layout(self.sigmoid(self.linear_a_g(norm)), self.linear_a_p(norm),
-+                                             pair_mask, tiled_backward=layout == "2")
-+                    b = triangle_gate_layout(self.sigmoid(self.linear_b_g(norm)), self.linear_b_p(norm),
-+                                             pair_mask, tiled_backward=layout == "2")
-+                product = torch.bmm(a, b.transpose(1, 2)).permute(1, 2, 0)
-+                update = self.linear_z(self.layer_norm_out(product)) * self.sigmoid(self.linear_g(norm))
-+                if inplace_safe:
-+                    return z.add_(update) if _add_with_inplace else z.copy_(update)
-+                return update
-+
-             if inplace_safe:
-                 x = self._inference_forward(
-                     z,
-@@ -535,15 +602,12 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
+@@ -535,15 +535,12 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
                  z_in = z.clone()
 
              z = self.layer_norm_in(z)
@@ -890,10 +737,10 @@ index b24889a99b6600b306e9330bee7f001d2d5f6f89..a988a2757ff9686687c3e9fa350af99f
          is_metal,
 diff --git a/protenix/utils/flaggems.py b/protenix/utils/flaggems.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0ae6e8a5a836b50ccfda9a149ac9fa17414937cc
+index 0000000000000000000000000000000000000000..d18b831e890e461bf81ffb3a3321a33cdb61bd35
 --- /dev/null
 +++ b/protenix/utils/flaggems.py
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,100 @@
 +"""Optional process-wide FlagGems dispatch for the train and inference runners."""
 +import importlib.util
 +import logging
@@ -903,13 +750,21 @@ index 0000000000000000000000000000000000000000..0ae6e8a5a836b50ccfda9a149ac9fa17
 +from pathlib import Path
 +
 +
++def _flaggems_root():
++    override = os.environ.get("PROTENIX_FLAGGEMS_ROOT")
++    if override:
++        return Path(override).expanduser().resolve()
++    # The model and backend are independent sibling checkouts.
++    workspace = Path(__file__).resolve().parents[3]
++    return workspace / "FlagGems-910C"
++
++
 +@lru_cache(maxsize=1)
 +def ascend_pair_masks_kernel():
 +    """Load only the model kernel from the checkout when using the 5.0 runtime."""
 +    import flag_gems
 +
-+    default = Path(__file__).resolve().parents[2] / "FlagGems-protenix" / "FlagGems-protenix"
-+    checkout = Path(os.environ.get("PROTENIX_FLAGGEMS_ROOT", default))
++    checkout = _flaggems_root()
 +    src = checkout / "src/flag_gems/runtime/backend/_ascend/fused/protenix_pair_masks.py"
 +    if Path(flag_gems.__file__).resolve().parent == (checkout / "src/flag_gems").resolve():
 +        from flag_gems.runtime.backend._ascend.fused.protenix_pair_masks import protenix_pair_masks
@@ -946,7 +801,7 @@ index 0000000000000000000000000000000000000000..0ae6e8a5a836b50ccfda9a149ac9fa17
 +    import flag_gems
 +
 +    if source:
-+        root = Path(os.environ["PROTENIX_FLAGGEMS_ROOT"]).resolve() / "src/flag_gems"
++        root = (_flaggems_root() / "src/flag_gems").resolve()
 +        if Path(flag_gems.__file__).resolve().parent != root:
 +            raise RuntimeError(f"Expected FlagGems source at {root}, got {flag_gems.__file__}")
 +    if selection in ("torch_npu", "aclnn"):
@@ -1354,7 +1209,7 @@ index 5b1ec6ce9ea7dd52e8f44a4a6f8171d51dbba581..9e029f452a49855b1be3b3ceca43737e
 
 diff --git a/runner/flagos.py b/runner/flagos.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1662ffbcb44971c5eba809d995ee8e97d3213a7
+index 0000000000000000000000000000000000000000..b37a2859186e5daa47e601ae4c8fbdc75ea06034
 --- /dev/null
 +++ b/runner/flagos.py
 @@ -0,0 +1,61 @@
@@ -1367,8 +1222,8 @@ index 0000000000000000000000000000000000000000..c1662ffbcb44971c5eba809d995ee8e9
 +def configure_common_eager():
 +    os.environ.update(
 +        PROTENIX_COMMON_EAGER="1", TORCH_COMPILE_DISABLE="1", LAYERNORM_TYPE="torch",
-+        PROTENIX_NPU_CACHE_PAIR_BIAS="0", PROTENIX_TRIANGLE_GATE_LAYOUT="0",
-+        PROTENIX_FLAGGEMS_PAIR_MASKS="0", PROTENIX_ASCEND_FUSED_GATES="0",
++        PROTENIX_NPU_CACHE_PAIR_BIAS="0",
++        PROTENIX_FLAGGEMS_PAIR_MASKS="0",
 +        PROTENIX_ASCEND_DENOISE_GRAPH="0", PROTENIX_CUDA_GRAPH="0",
 +        PROTENIX_CUDA_FIXED_CACHE="0",
 +    )
@@ -1753,10 +1608,10 @@ index 0000000000000000000000000000000000000000..999a998cbfbb2de8dd4ac401249c42ef
 +    main()
 diff --git a/tests/test_flagos_training.py b/tests/test_flagos_training.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b2668abbf6681ff2fda0f50fac3cc8cf864c68f
+index 0000000000000000000000000000000000000000..9b9f4c66a6b55011860da810f1cfb3063992eee9
 --- /dev/null
 +++ b/tests/test_flagos_training.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,98 @@
 +"""Check FlagOS selection and worker registration without a physical NPU."""
 +
 +import os
@@ -1815,6 +1670,16 @@ index 0000000000000000000000000000000000000000..5b2668abbf6681ff2fda0f50fac3cc8c
 +        for key in ("PROTENIX_ASCEND_DENOISE_GRAPH", "PROTENIX_CUDA_GRAPH"):
 +            self.assertEqual(os.environ[key], "0")
 +        self.assertEqual(os.environ["TORCH_COMPILE_DISABLE"], "1")
++
++    def test_sibling_checkout_and_explicit_override(self):
++        from protenix.utils import flaggems
++
++        root = Path(os.environ.pop("PROTENIX_FLAGGEMS_ROOT"))
++        source = root / "Protenix/protenix/utils/flaggems.py"
++        with patch.object(flaggems, "__file__", str(source)):
++            self.assertEqual(flaggems._flaggems_root(), root / "FlagGems-910C")
++            os.environ["PROTENIX_FLAGGEMS_ROOT"] = str(root / "custom")
++            self.assertEqual(flaggems._flaggems_root(), root / "custom")
 +
 +    def test_explicit_list(self):
 +        os.environ["PROTENIX_FLAGGEMS"] = "unfold_backward, mm"

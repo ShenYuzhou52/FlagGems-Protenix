@@ -7,9 +7,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-NATIVE = (
-    Path(__file__).resolve().parents[1] / "src/flag_gems/runtime/backend/_ascend/native"
-)
+if __package__:
+    from .ascend import NATIVE, library_dir
+else:
+    from ascend import NATIVE, library_dir
 
 
 def build():
@@ -24,7 +25,7 @@ def build():
     )
     if not marker or "void* arg0, void* arg1, int32_t arg2" not in stub:
         raise RuntimeError("Missing or incompatible Triton launcher")
-    output = Path(os.getenv("FLAG_GEMS_ASCEND_LIB_DIR", NATIVE / "lib")).expanduser()
+    output = library_dir()
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="denoise-sdpa-") as directory:
         source = Path(directory) / "denoise_sdpa_host.cxx"

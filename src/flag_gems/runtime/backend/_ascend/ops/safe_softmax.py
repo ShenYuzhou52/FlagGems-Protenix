@@ -9,7 +9,7 @@ import torch
 import triton
 
 from ..native import native_path
-from .softmax_rows import _softmax_rows_kernel
+from .softmax_fp32 import _softmax_rows_kernel
 
 _callback = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_int)
 logger = logging.getLogger(__name__)

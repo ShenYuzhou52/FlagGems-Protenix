@@ -4,6 +4,11 @@ import inspect
 import os
 from pathlib import Path
 
+if __package__:
+    from .ascend import BACKEND
+else:
+    from ascend import BACKEND
+
 
 def main():
     import torch
@@ -17,10 +22,9 @@ def main():
     os.environ["FLAG_GEMS_ASCEND_SIGMOID_VECTOR_FP32"] = "1"
     import flag_gems
 
-    package = Path(__file__).resolve().parents[1] / "src/flag_gems"
     for name in ("sigmoid", "unfold_backward"):
         origin = Path(inspect.getfile(getattr(flag_gems, name))).resolve()
-        if origin != package / "runtime/backend/_ascend/ops" / (name + ".py"):
+        if origin != BACKEND / "ops" / (name + ".py"):
             raise RuntimeError(f"Unexpected {name} implementation at {origin}")
 
     x = torch.randn(64, 128)

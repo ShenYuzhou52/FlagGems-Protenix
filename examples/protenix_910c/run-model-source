@@ -2,6 +2,9 @@
 # Installed beside run-model on the 910C host. The original image is left intact.
 set -eu
 base=${PROTENIX_PROJECT_ROOT:-$(cd "$(dirname "$0")" && pwd)}
+# Container paths, relative to the project directory mounted below.
+model=${PROTENIX_MODEL_ROOT:-/project/repos/Protenix}
+gems=${PROTENIX_FLAGGEMS_ROOT:-/project/repos/FlagGems-910C}
 [[ ${1:-} == protenix ]] || { echo 'Usage: run-model-source protenix COMMAND ...' >&2; exit 2; }
 shift
 dev=${NPU_DEVICE:?set NPU_DEVICE to the allocated logical device}
@@ -10,8 +13,9 @@ exec docker run --rm -i --runtime=runc \
     --device="/dev/davinci$dev" --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/dcmi:/usr/local/dcmi:ro \
     -v /usr/local/sbin/npu-smi:/usr/local/bin/npu-smi:ro -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-    -v "$base:/project" -w "${PROTENIX_MODEL_ROOT:-/project/work/protenix}" \
-    -e PROTENIX_COMMON_EAGER -e PROTENIX_MODEL_ROOT -e PROTENIX_FLAGGEMS_ROOT -e PROTENIX_FLAGGEMS \
+    -v "$base:/project" -w "$model" \
+    -e PROTENIX_MODEL_ROOT="$model" -e PROTENIX_FLAGGEMS_ROOT="$gems" \
+    -e PROTENIX_COMMON_EAGER -e PROTENIX_FLAGGEMS -e PROTENIX_TRIANGLE_TWO_BIAS -e TASK_QUEUE_ENABLE \
     -e XDG_CACHE_HOME=/project/work/protenix/cache \
     -e TRITON_CACHE_DIR=/project/work/protenix/cache/source-cann900/triton \
     -e FLAGGEMS_CACHE_DIR=/project/work/protenix/cache/source-cann900/gems \
@@ -19,7 +23,5 @@ exec docker run --rm -i --runtime=runc \
     "$(cat "$base/env/image-source-id")" -c '
         source /usr/local/Ascend/cann-9.0.0/set_env.sh
         export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:$LD_LIBRARY_PATH
-        cann_python=${PYTHONPATH:-}
-        source /project/work/baseline/profile910c/source_stack.sh
-        export PYTHONPATH=$PYTHONPATH${cann_python:+:$cann_python}
+        source "$PROTENIX_FLAGGEMS_ROOT/examples/protenix_910c/source_stack.sh" || exit 1
         exec "$@"' bash "$@"

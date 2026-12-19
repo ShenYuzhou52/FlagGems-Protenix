@@ -1,36 +1,23 @@
 """Compile source BMM for runtime dimensions and retain queued current-stream submission."""
 
 import ctypes
-import fcntl
-import hashlib
-import json
 import logging
-import os
 import subprocess
-import sys
-from pathlib import Path
 from threading import RLock
 
 import torch
 import torch_npu
 
 from ..native import native_path
-from .acl_loader import _check, _runtime
+from ..native.acl_loader import _check, _runtime
+from .gemm_utils import compiled_gemm, gemm_cache
 
 
 def make_compiler():
     """Create a loader for one NPU. The returned closure owns all ELF handles."""
-    root = Path(__file__).parent
-    source = root / "source_gemm"
     torch.npu.current_device()  # Initialize the device before loading the queue extension.
     torch.ops.load_library(str(native_path("general_bmm_queue.so")))
-    digest = hashlib.sha256()
-    for file in sorted(source.glob("*.py")):
-        digest.update(file.name.encode())
-        digest.update(file.read_bytes())
-    cache = Path(os.environ.get("FLAGGEMS_CACHE_DIR", Path.home() / ".cache/flag_gems"))
-    cache = cache / "source-bmm" / digest.hexdigest()[:20]
-    cache.mkdir(parents=True, exist_ok=True)
+    cache = gemm_cache("source-bmm")
     functions = {}
     lock = RLock()
 
@@ -38,24 +25,7 @@ def make_compiler():
         with lock:
             if spec in functions:
                 return functions[spec]
-            work = cache / "-".join(str(int(d)) for d in spec)
-            work.mkdir(exist_ok=True)
-            with (work / "compile.lock").open("a") as guard:
-                fcntl.flock(guard, fcntl.LOCK_EX)
-                metadata = work / "entry.json"
-                if not metadata.exists():
-                    command = [
-                        sys.executable,
-                        str(source / "source_linear_compile.py"),
-                        str(work),
-                        *(str(int(d)) for d in spec),
-                    ]
-                    with (work / "compile.log").open("w") as log:
-                        subprocess.run(command, check=True, stdout=log, stderr=log)
-                entry = json.loads(metadata.read_text())
-                obj = work / entry["file"]
-                if hashlib.sha256(obj.read_bytes()).hexdigest() != entry["sha256"]:
-                    raise RuntimeError("Source BMM object checksum mismatch")
+            with compiled_gemm(cache, spec, spec) as (obj, entry):
                 binary, function = ctypes.c_void_p(), ctypes.c_void_p()
                 _check(
                     _runtime().aclrtBinaryLoadFromFile(

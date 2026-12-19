@@ -28,7 +28,7 @@ def check_layout(router, batch, heads, rows, width):
     from flag_gems.runtime.backend._ascend.fused.triangle_attention import (
         _native_product,
     )
-    from flag_gems.runtime.backend._ascend.ops.triangle_bmm import _static, _triton
+    from flag_gems.runtime.backend._ascend.ops.bmm_fp32 import _static, _triton
 
     inputs = tuple(
         torch.randn(batch, rows, heads, width, device="npu").transpose(1, 2)
@@ -114,7 +114,7 @@ if __name__ == "__main__":
     from flag_gems.runtime.backend._ascend.fused.triangle_attention import (
         _native_product,
     )
-    from flag_gems.runtime.backend._ascend.ops.triangle_bmm import TriangleBmm
+    from flag_gems.runtime.backend._ascend.ops.bmm_fp32 import TriangleBmm
 
     tuner = TriangleBmm(_native_product)
     with torch.no_grad(), torch.npu.stream(torch.npu.Stream()):

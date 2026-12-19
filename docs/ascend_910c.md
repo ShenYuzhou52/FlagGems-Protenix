@@ -2,6 +2,37 @@
 
 这个工作目录基于 FlagGems `protenix` 分支的 `d369ff6bdb`。新代码在 [`runtime/backend/_ascend`](../src/flag_gems/runtime/backend/_ascend) 内维护。历史 v20 快照保留原样，旧的 `build_mentor_eager.py` 仅用于复现历史目录。请勿用它重复修改本仓库。
 
+## 仓库布局与路径约定
+
+从干净检出开始，请先按[模型补丁和启动说明](../examples/protenix_910c/README.md)准备同级目录。训练与推理共用一份源码。自定义目录时设置 `PROTENIX_FLAGGEMS_ROOT` 和 `PROTENIX_MODEL_ROOT`，两者都指向仓库根目录。前者下的 `src/` 才是 Python 搜索路径。
+
+```text
+workspace/
+├── Protenix/                           runner/flagos.py → protenix/utils/flaggems.py
+└── FlagGems-910C/
+    ├── examples/protenix_910c/          模型补丁、环境与启动脚本
+    ├── src/flag_gems/runtime/backend/
+    │   ├── _thead/                      真武 PPU 参考实现
+    │   └── _ascend/                     昇腾 910C 实现
+    │       ├── registration.py          选择、排除和注册
+    │       ├── ops/                     ATen 算子和 FP32 专用核
+    │       ├── fused/                   跨算子融合和窗口调度
+    │       └── native/                  AscendCL、C++、Ascend C、lib/
+    ├── tools/                           构建、归档恢复和设备入口检查
+    │   └── ascend/                      专项数值和性能检查
+    └── tests/                           无卡注册、路径和编译缓存测试
+```
+
+| 计算环节 | 真武 `_thead/` | 昇腾 `_ascend/` |
+|---|---|---|
+| 标准 BMM 导出 | `ops/bmm.py` | `ops/bmm.py` |
+| FP32 BMM | `ops/bmm_fp32.py` | [ops/bmm_fp32.py](../src/flag_gems/runtime/backend/_ascend/ops/bmm_fp32.py) 负责三角 QK、PV 选核，通用静态编译入口在 `ops/source_bmm.py` |
+| GEMM 公共逻辑 | `ops/gemm_utils.py` | [ops/gemm_utils.py](../src/flag_gems/runtime/backend/_ascend/ops/gemm_utils.py) 管理 Linear、BMM 的编译、文件锁、缓存和校验 |
+| FP32 Softmax | `ops/softmax_fp32.py` | [ops/softmax_fp32.py](../src/flag_gems/runtime/backend/_ascend/ops/softmax_fp32.py) 提供行核，由 `ops/safe_softmax.py` 调用 |
+| 三角偏置和注意力 | `ops/triangle_bias.py` | `fused/triangle_attention.py` 调度双偏置、打包、分块和窗口流水，设备端在 `native/triangle_pipe.cpp` |
+
+两个后端采用相同的标准算子目录和命名。910C 的跨窗口调度、AscendCL 加载与 CANN 编译仍由昇腾后端管理。公共入口保持 `flag_gems.enable()` 和 `flag_gems.only_enable()`。旧私有导入 `ops.triangle_bmm`、`ops.softmax_rows`、`ops.acl_loader` 分别改为 `ops.bmm_fp32`、`ops.softmax_fp32`、`native.acl_loader`。原 `tools/check_*.py` 专项脚本移到 `tools/ascend/`，总入口 `tools/check_ascend_910c.py` 保持原位。
+
 ## 一次启用 Protenix 的 910C 算子
 
 在当前 Protenix 启动器中，910C 源码模式的 common eager 训练默认由每个 worker 调用一次 `flag_gems.enable()`。显式传入算子清单时仍调用 `only_enable`。独立程序可在选定 NPU、导入 Protenix 训练器后直接调用同一 API。两种方式择一。
@@ -50,7 +81,7 @@ PyTorch ATen
 | `protenix40_linear` | `ops/source_linear.py`、`ops/source_bmm.py`、`ops/source_gemm/` | 同时接管 BMM，移除重复的 `bmm` 选择项 |
 | `protenix40_vector` | `ops/locality_vector.py`、`native/locality_vector_pressure_sampled.cpp` | 向量组含 Sigmoid，避免重复注册 |
 | `protenix_ppu_row_norm` | `ops/row_norm.py`、`ops/row_norm_kernel.py` | 旧名称保留，实际调用 910C 实现 |
-| `protenix_denoiser_softmax` | `ops/safe_softmax.py`、`ops/softmax_rows.py` | 安全 Softmax 的 C++ 分发与 Triton 核 |
+| `protenix_denoiser_softmax` | `ops/safe_softmax.py`、`ops/softmax_fp32.py` | 安全 Softmax 的 C++ 分发与 Triton 核 |
 | `protenix_triangle_attention`、`protenix_triangle_attention_cann`、`protenix_triangle_packed_qkv` | `fused/triangle_attention.py`、`fused/pack_qkv.py`、`fused/triangle_ascendc.py` | 三选一 |
 | `protenix_foreach_norm` | `ops/foreach_norm.py` | 分组计算范数 |
 | `protenix_batched_updates` 或 `protenix_adam_addcdiv`、`protenix_clip_mul` | `ops/foreach_updates.py` | C++ 与 Python 更新路径互斥 |
@@ -88,7 +119,7 @@ export FLAG_GEMS_ASCEND_TRIANGLE_BMM=auto
 
 显式 `only_enable` 未设置该变量时沿用原生 QK 和 PV。新 `enable()` 的三角组默认自动选核，显式设置 `FLAG_GEMS_ASCEND_TRIANGLE_BMM=native` 可关闭选核。自动模式使用同一 910C 后端的 `general_bmm_queue.so`、CANN 静态编译工具和 Triton。只影响无梯度 FP32 三角注意力，不全局替换 `aten::matmul`。首次遇到新布局需要编译并同步测速，适合重复推理。该过程要求 eager 模式，不能在捕图期间执行。
 
-- [矩阵乘](../src/flag_gems/runtime/backend/_ascend/ops/triangle_bmm.py)按设备、窗口数、头数、查询行数、头宽和补齐宽度缓存执行函数。输入必须是对齐的连续打包结果。QK 直接读转置步长，PV 读取概率矩阵。两次乘法都使用调用方的输出空间。对超出临时存储预算或不符合布局要求的输入保留原路径。
+- [矩阵乘](../src/flag_gems/runtime/backend/_ascend/ops/bmm_fp32.py)按设备、窗口数、头数、查询行数、头宽和补齐宽度缓存执行函数。输入必须是对齐的连续打包结果。QK 直接读转置步长，PV 读取概率矩阵。两次乘法都使用调用方的输出空间。对超出临时存储预算或不符合布局要求的输入保留原路径。
 - 首次用独立随机数生成器构造相同布局的 FP32 输入，分别比较原生、CANN 源码静态核、两种 Triton 分块。与原生输出逐值一致、六轮交错计时中至少五轮胜出且耗时中位数降低超过 2% 才进入候选。主块和尾块独立选择。缓存不保留模型输入或输出，重新启动进程会重新测速。
 - [单块核](../src/flag_gems/runtime/backend/_ascend/fused/triangle_direct.py)对一个 128 行块内能容纳的交错布局直接读 Q/K/V。另测含打包和归一化的完整注意力段，达到相同标准才省略打包。头宽支持 32 和 48。选择不依赖输入文件名、测例编号或模型张量内容。
 - 设备轨迹中的 `_triangle_bmm_fp32`、`_triangle_direct_qk`、`_triangle_direct_pv` 属于 Triton。`gems_src_bmm_v2_*` 是 FlagGems 从 CANN 源码生成的静态核。原生 ACLNN 回退单独统计。日志中的打包选核为中间结果，出现 `direct=True` 时以直接读取路径为准。
@@ -122,7 +153,7 @@ QK → 当前窗口块的显存分数区
 
 安装后重新执行 `python tools/build_ascend_products.py`，构建 `triangle_pipe.o` 和带新入口的 `window_loop.so`。缺少新产物时保留原有候选。首次遇到一种布局时，使用独立随机输入，只有完整输出逐值一致的候选才进入计时。新候选还需比下一个可用方案快至少 2%，并在六轮中赢下至少五轮。选择只缓存执行计划，日志显示 `selected=pipeline` 时，需结合轨迹中的 `gems_triangle_pipe_0` 核对实际命中。
 
-`TASK_QUEUE_ENABLE=1 python tools/check_triangle_pipeline.py` 可在非默认流上对比旧版与新版本。检查有限掩码、负无穷掩码、交错偏置、尾块、输出一致性以及完整注意力段的十轮交错耗时。
+`TASK_QUEUE_ENABLE=1 python tools/ascend/check_triangle_pipeline.py` 可在非默认流上对比旧版与新版本。检查有限掩码、负无穷掩码、交错偏置、尾块、输出一致性以及完整注意力段的十轮交错耗时。
 
 ### 训练矩阵乘和梯度布局
 
@@ -169,7 +200,7 @@ $runtime = "$archive/triangle-910c/coverage60/shape-general-v20/src/flag_gems/ru
 python tools/stage_ascend.py $runtime --training-library "$archive/train-foreach-cpp.tgz"
 ```
 
-原始二进制面向 Linux、Ascend910_9382、CANN 9.0.0 和归档对应的 Torch / torch_npu 2.10 ABI。安装 wheel 或改用重新编译的库时，设置 `FLAG_GEMS_ASCEND_LIB_DIR` 指向兼容文件所在目录。此变量优先于源码目录。校验表只适用于原始归档。
+原始二进制面向 Linux、Ascend910_9382、CANN 9.0.0 和归档对应的 Torch / torch_npu 2.10 ABI。安装 wheel 或改用重新编译的库时，设置 `FLAG_GEMS_ASCEND_LIB_DIR` 指向兼容文件所在目录。构建、归档恢复和运行时查找均优先使用该变量。归档恢复时显式传入的 `--destination` 优先级最高。校验表只适用于原始归档。
 
 ## 可选的去噪注意力路径
 
@@ -179,7 +210,7 @@ python tools/stage_ascend.py $runtime --training-library "$archive/train-foreach
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export BASE_DEVICE=npu TORCH_COMPILE_DISABLE=1
 python tools/build_ascend_sdpa.py
-python tools/check_ascend_sdpa.py
+python tools/ascend/check_ascend_sdpa.py
 ```
 
 在已有推理选择中同时包含 `protenix_denoiser_softmax` 和 `ascend_unit_sdpa`。后者在 ATen 的两个 NPU 分派键上接管 `scaled_dot_product_attention`。仅处理无梯度、FP32、显式 `scale=1`、无 dropout、非因果、无 GQA 的稠密输入，键长度上限为 512。内层矩阵乘沿用后端实际分派。
@@ -236,23 +267,24 @@ CPU 绑核在启动器配置。根据机器可用 CPU 列表为每个进程分�
 
 ```bash
 python tools/build_ascend_products.py
-python tools/check_ascend_products.py
-python tools/check_strided_rows.py
-python tools/check_training_rows.py
-PROTENIX_EAGER_INFERENCE_MODE=1 python tools/check_gradient_lists.py
-python tools/check_prefetch_vector.py
-python tools/check_flat_heads.py
-TASK_QUEUE_ENABLE=1 python tools/check_triangle_square.py
-TASK_QUEUE_ENABLE=1 python tools/check_triangle_pipeline.py
-TASK_QUEUE_ENABLE=1 python tools/check_cross_window.py
-TASK_QUEUE_ENABLE=1 python tools/check_wide.py
-PROTENIX_COMMON_EAGER=1 PROTENIX_EAGER_INFERENCE_MODE=1 FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1 TASK_QUEUE_ENABLE=1 python tools/check_dense_div.py
+python tools/ascend/check_ascend_products.py
+python tools/ascend/check_gemm_cache.py
+python tools/ascend/check_strided_rows.py
+python tools/ascend/check_training_rows.py
+PROTENIX_EAGER_INFERENCE_MODE=1 python tools/ascend/check_gradient_lists.py
+python tools/ascend/check_prefetch_vector.py
+python tools/ascend/check_flat_heads.py
+TASK_QUEUE_ENABLE=1 python tools/ascend/check_triangle_square.py
+TASK_QUEUE_ENABLE=1 python tools/ascend/check_triangle_pipeline.py
+TASK_QUEUE_ENABLE=1 python tools/ascend/check_cross_window.py
+TASK_QUEUE_ENABLE=1 python tools/ascend/check_wide.py
+PROTENIX_COMMON_EAGER=1 PROTENIX_EAGER_INFERENCE_MODE=1 FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1 TASK_QUEUE_ENABLE=1 python tools/ascend/check_dense_div.py
 ```
 
 在仓库根目录运行以下检查。注册测试使用模拟模块，验证选择项、冲突、缺库行为和向通用注册器传递的名称。
 
 ```sh
-python tests/test_ascend_registration.py
+python -m unittest discover -s tests -p 'test_ascend_*.py'
 python tools/ci_checks/check_init_exports.py
 ```
 
@@ -263,10 +295,12 @@ export PROTENIX_FLAGGEMS_ROOT="$PWD"
 export PROTENIX_FLAGGEMS_STACK=source
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 python tools/check_ascend_910c.py
-python tools/check_ascend_inference.py
-python tools/check_triangle_bmm.py
-python tools/check_triangle_square.py
+python tools/ascend/check_ascend_inference.py
+python tools/ascend/check_triangle_bmm.py
+python tools/ascend/check_triangle_square.py
 ```
+
+在新的 `FLAGGEMS_CACHE_DIR` 下运行 `tools/ascend/check_gemm_cache.py` 可验证首次编译和再次调用。两个缓存子目录 `source-linear/` 和 `source-bmm/` 保留各自的形状键，只对 `ops/source_gemm/` 下的编译器源码计算摘要。
 
 设备检查核对标准导出来源，并将 Sigmoid、Unfold 反向、LayerNorm 和 Safe Softmax 的输出与 CPU 参考比较。数值通过仍需结合设备轨迹判断实际命中情况。历史 v20 的计时、精度和覆盖率不能直接当作本目录的实测结果。
 

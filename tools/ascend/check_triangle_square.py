@@ -25,7 +25,7 @@ def check_tile(batch, rows):
         square_tile,
         try_square,
     )
-    from flag_gems.runtime.backend._ascend.ops.triangle_bmm import TriangleBmm
+    from flag_gems.runtime.backend._ascend.ops.bmm_fp32 import TriangleBmm
 
     tile = square_tile(batch, 8, rows, 32)
     assert tile is not None

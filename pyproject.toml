@@ -316,7 +316,7 @@ flaggems-flagtune-compare = "flag_gems.flagtune.offline.cli.compare:main"
 
 "flag_gems" = ["backends.yaml"]
 "flag_gems.runtime" = ["*/**/*.yaml"]
-"flag_gems.runtime.backend._ascend.native" = ["v20.sha256.json", "*.cpp", "*.cxx"]
+"flag_gems.runtime.backend._ascend.native" = ["v20.sha256.json", "*.cpp", "*.cxx", "*.h"]
 "flag_gems.runtime.backend._metax" = ["stft_fft_shim.cpp"]
 "flag_gems.flagtune.inference" = ["manifest.json"]
 "flag_gems.flagtune.offline.contracts" = ["configs/*.yaml"]

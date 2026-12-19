@@ -10,13 +10,14 @@ import torch
 import torch_npu
 from torch.utils.cpp_extension import include_paths, library_paths
 
+if __package__:
+    from .ascend import NATIVE, library_dir
+else:
+    from ascend import NATIVE, library_dir
+
 
 def build(*, training=False):
-    native = (
-        Path(__file__).resolve().parents[1]
-        / "src/flag_gems/runtime/backend/_ascend/native"
-    )
-    out = Path(os.getenv("FLAG_GEMS_ASCEND_LIB_DIR", native / "lib")).expanduser()
+    out = library_dir()
     out.mkdir(parents=True, exist_ok=True)
     npu = Path(torch_npu.__file__).parent
     cann = Path(os.environ["ASCEND_HOME_PATH"])
@@ -74,7 +75,7 @@ def build(*, training=False):
                         )
                     ],
                     *(["-DGEMS_WIDE_QK"] if stem == "triangle_pipe_wide" else []),
-                    str(native / (stem.removesuffix("_wide") + ".cpp")),
+                    str(NATIVE / (stem.removesuffix("_wide") + ".cpp")),
                     "-o",
                     str(obj),
                 ],
@@ -106,7 +107,7 @@ def build(*, training=False):
                     "-D_GLIBCXX_USE_CXX11_ABI="
                     + str(int(torch.compiled_with_cxx11_abi())),
                     *[f"-I{s}" for s in inc],
-                    str(native / file),
+                    str(NATIVE / file),
                     *[f"-L{s}" for s in libs],
                     "-ltorch_cpu",
                     "-ltorch",

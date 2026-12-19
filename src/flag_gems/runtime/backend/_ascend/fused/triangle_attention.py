@@ -78,7 +78,7 @@ def install(owner, record, use_ascendc, pack_inputs=False, *, auto_bmm=False):
 
             mode = os.getenv("FLAG_GEMS_ASCEND_TRIANGLE_BMM")
             if mode == "auto" or (mode is None and auto_bmm):
-                from ..ops.triangle_bmm import TriangleBmm
+                from ..ops.bmm_fp32 import TriangleBmm
                 from .triangle_direct import try_direct
                 from .triangle_square import try_square
 
