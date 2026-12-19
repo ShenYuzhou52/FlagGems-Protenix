@@ -2,7 +2,9 @@
 
 import ctypes
 import subprocess
+import weakref
 from functools import lru_cache
+from threading import Lock
 
 import torch
 import torch_npu
@@ -25,8 +27,50 @@ def _submit(path, pipelined, wide):
     return fn
 
 
+def _release_lane(lib, lane, device):
+    with torch.npu.device(device):
+        lib.destroy_lane(lane)
+
+
+class _CrossWindow:
+    """Serialize host submission only. All PV completions join the caller stream."""
+
+    def __init__(self, device, submit, lane, lib):
+        self.lock = Lock()
+        self.lane = lane
+        self.submit = submit
+        # CANN owns remaining resources during process teardown.
+        weakref.finalize(self, _release_lane, lib, lane, device).atexit = False
+
+    def __call__(self, stream, pipe, kernels, *args):
+        with self.lock:
+            return self.submit(stream, pipe, kernels, *args[:8], self.lane, *args[8:])
+
+
+def _cross_window(device):
+    lib = ctypes.CDLL(str(native_path("window_loop.so")))
+    lib.make_lane.restype = ctypes.c_void_p
+    lib.destroy_lane.argtypes = [ctypes.c_void_p]
+    lib.destroy_lane.restype = None
+    submit = lib.submit_cv_windows
+    submit.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_uint32] * 6
+    submit.restype = ctypes.c_int
+    lane = lib.make_lane()
+    return _CrossWindow(device, submit, lane, lib) if lane else None
+
+
 def window_plan(
-    router, device, batch, heads, rows, channels, block, *, valid_rows=None, wide=False
+    router,
+    device,
+    batch,
+    heads,
+    rows,
+    channels,
+    block,
+    *,
+    valid_rows=None,
+    wide=False,
+    overlap=False,
 ):
     pipelined = valid_rows is not None
     if wide and (not pipelined or rows % 128 != 64):
@@ -40,6 +84,11 @@ def window_plan(
         or block * heads * rows * rows * 4 > (112 << 20)
     ):
         return None
+    if overlap:
+        # Two slots, each containing QK and (only for a wide QK) probabilities.
+        width = 2 * rows + 64 if wide else rows
+        if not pipelined or block * heads * rows * width * 4 > (80 << 20):
+            return None
     try:
         submit = _submit(native_path("window_loop.so"), pipelined, wide)
         if pipelined:
@@ -71,6 +120,13 @@ def window_plan(
             except subprocess.CalledProcessError:
                 return None
             args.extend((handle, entry["blocks"], entry["arg_bytes"]))
+    if overlap:
+        try:
+            submit = _cross_window(device)
+        except (AttributeError, FileNotFoundError):
+            return None
+        if submit is None:
+            return None
     kernels = (ctypes.c_size_t * len(args))(*args)
 
     def run(packed, mask, bias):
@@ -95,8 +151,9 @@ def window_plan(
             for t in tensors
         ) or any(t.data_ptr() % 512 for t in packed):
             return None
-        scores = q.new_empty((block, heads, rows, key_rows))
-        prob = (q.new_empty((block, heads, rows, pitch)),) if wide else ()
+        capacity = 2 * block if overlap else block
+        scores = q.new_empty((capacity, heads, rows, key_rows))
+        prob = (q.new_empty((capacity, heads, rows, pitch)),) if wide else ()
         out = torch.empty_like(q)
         stream = torch.npu.current_stream(device)
         rc = submit(
@@ -104,6 +161,7 @@ def window_plan(
             func if pipelined else _kernel(),
             kernels,
             *(t.data_ptr() for t in (*tensors, scores, out, *prob)),
+            *((None,) if overlap and not wide else ()),
             batch,
             block,
             heads,

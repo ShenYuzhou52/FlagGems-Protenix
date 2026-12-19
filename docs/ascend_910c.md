@@ -196,6 +196,19 @@ python tools/check_ascend_sdpa.py
 
 分数和概率使用分离缓冲区。每次处理的窗口数减半，临时分数与概率的总字节数相对原单缓冲区至多扩大到 1 + 32/P 倍。K 的打包区另计。完整段输出需逐值匹配，交错计时需同时通过原有的收益和胜出次数检查。缺少新目标文件时保留原候选。打包和归一化核的实现见 [pack_qkv.py](../src/flag_gems/runtime/backend/_ascend/fused/pack_qkv.py) 和 [triangle_pipe.cpp](../src/flag_gems/runtime/backend/_ascend/native/triangle_pipe.cpp)。
 
+### Cube 与 Vector 的跨窗口流水
+
+启用 910C 的三角注意力后，[窗口计划](../src/flag_gems/runtime/backend/_ascend/fused/window_loop.py)会为满足约束的 FP32 推理布局多测一个 `cross_window` 候选。调用流执行 QK 和 PV，独立流执行掩码、共享偏置和 Softmax。每个块由两次跨流事件建立依赖。向量核处理第 i 块时，矩阵核可以处理下一块 QK 或上一块 PV。QK 和 PV 仍共用矩阵单元，分数和概率仍通过全局内存传递。
+
+[提交循环](../src/flag_gems/runtime/backend/_ascend/native/window_loop.cpp)交替使用两个工作区。当前块的 PV 在调用流等到向量核完成后才能开始，同一槽位要等到 PV 读完才可供下下块 QK 复用。尾块按实际窗口数编译。每个计划独占事件和辅助流，锁保护整批入队，退出时主流已排入所有 PV。正常提交无需主机逐块同步。
+
+分块目标是控制活跃数据量。每槽分数和概率合计上限为 80 MiB，双槽最多 160 MiB，另计 Q、K、V、偏置、掩码和输出。这个数值是实测选用的工作区预算，不能用来推断芯片的物理 L2 容量。对于 8 头、头宽 32 的布局，令 P 为对齐后的行数，每窗按以下大小估算。
+
+- 方阵就地归一化需 `4 × 8 × P × P` 字节。
+- 矩形 QK 单独存概率，需 `4 × 8 × P × (2P + 64)` 字节。
+
+块长向下取 3 个窗口的整数倍，让窗口数与头数的乘积是 24 的整数倍。至少分成四块，无法容纳一组时保留单流路径。新候选须在独立随机输入上与原实现逐值相等，六次交错测试中至少五次快于单流最快候选，且中位耗时降低超过 3%。计时包含打包、计算和裁剪。缺少新符号或无法创建辅助流时沿用原选核逻辑。可在新进程启动前设置 `FLAG_GEMS_ASCEND_CV=0` 做单流对照。选择结果按设备和布局缓存。
+
 ### 去噪与 CPU 调度
 
 仅有缩放权重的连续 FP32 LayerNorm 在宽度为 64 至 256 的二次幂时使用 8192 元素分块。每行的归约宽度和顺序保持不变。训练和切片路径各自沿用原有实现。
@@ -231,6 +244,7 @@ python tools/check_prefetch_vector.py
 python tools/check_flat_heads.py
 TASK_QUEUE_ENABLE=1 python tools/check_triangle_square.py
 TASK_QUEUE_ENABLE=1 python tools/check_triangle_pipeline.py
+TASK_QUEUE_ENABLE=1 python tools/check_cross_window.py
 TASK_QUEUE_ENABLE=1 python tools/check_wide.py
 PROTENIX_COMMON_EAGER=1 PROTENIX_EAGER_INFERENCE_MODE=1 FLAG_GEMS_ASCEND_PROTENIX_SELECTIVE=1 TASK_QUEUE_ENABLE=1 python tools/check_dense_div.py
 ```

@@ -66,6 +66,15 @@ def _aligned(normalize, args, pitch, block, plan=None):
     return None
 
 
+def _cache_block(batch, heads, pitch, wide):
+    # One working set includes both scores and probabilities for rectangular QK.
+    # Round down to whole waves on 24 Cube cores with 8 heads per window.
+    width = 2 * pitch + 64 if wide else pitch
+    capacity = (80 << 20) // (4 * heads * pitch * width)
+    block = min(batch // 4, capacity) // 3 * 3
+    return block if block >= 3 else 0
+
+
 def _select(router, normalize, device, shape, tile):
     batch, heads, rows, channels = shape
     rng = torch.Generator(device=device).manual_seed(71)
@@ -116,6 +125,25 @@ def _select(router, normalize, device, shape, tile):
             wide=True,
         )
 
+    cross = None
+    cache_block = _cache_block(batch, heads, pitch, wide is not None)
+    if fast and cache_block and os.getenv("FLAG_GEMS_ASCEND_CV", "1") == "1":
+        cross = window_plan(
+            router,
+            device,
+            batch,
+            heads,
+            pitch,
+            channels,
+            cache_block,
+            valid_rows=rows,
+            wide=wide is not None,
+            overlap=True,
+        )
+
+    def cross_window():
+        return _aligned(normalize, args, pitch, cache_block, cross)
+
     def rectangular():
         return _aligned(normalize, args, pitch, wide_block, wide)
 
@@ -135,6 +163,8 @@ def _select(router, normalize, device, shape, tile):
         trials.append(pipeline)
     if wide:
         trials.append(rectangular)
+    if cross:
+        trials.append(cross_window)
     for fn in trials:
         actual = fn()
         if (
@@ -161,7 +191,9 @@ def _select(router, normalize, device, shape, tile):
             stream.synchronize()
             times[j].append((time.perf_counter() - start) * 1e3)
     medians = list(map(statistics.median, times))
-    winner = min(range(len(candidates)), key=medians.__getitem__)
+    # First make the unchanged single-stream decision, independently of CV.
+    serial = [i for i, fn in enumerate(candidates) if fn is not cross_window]
+    winner = min(serial, key=medians.__getitem__)
     if (
         medians[winner] >= medians[0] * 0.97
         or sum(y < x for x, y in zip(times[0], times[winner])) < 5
@@ -169,9 +201,7 @@ def _select(router, normalize, device, shape, tile):
         winner = 0
     if candidates[winner] in (pipeline, rectangular):
         # A candidate must improve the best validated fallback as well.
-        runner_up = min(
-            (j for j in range(len(candidates)) if j != winner), key=medians.__getitem__
-        )
+        runner_up = min((j for j in serial if j != winner), key=medians.__getitem__)
         if (
             medians[winner] >= medians[runner_up] * 0.98
             or sum(y < x for x, y in zip(times[runner_up], times[winner])) < 5
@@ -182,6 +212,14 @@ def _select(router, normalize, device, shape, tile):
                 or sum(y < x for x, y in zip(times[0], times[winner])) < 5
             ):
                 winner = 0
+    if cross_window in candidates:
+        idx = candidates.index(cross_window)
+        best = min(serial, key=medians.__getitem__)
+        if (
+            medians[idx] < 0.97 * medians[best]
+            and sum(y < x for x, y in zip(times[best], times[idx])) >= 5
+        ):
+            winner = idx
     _log.info(
         "Square tile %s %s ms=%s selected=%s",
         shape,
@@ -189,6 +227,8 @@ def _select(router, normalize, device, shape, tile):
         {f.__name__: round(t, 3) for f, t in zip(candidates, medians)},
         candidates[winner].__name__,
     )
+    if candidates[winner] is cross_window:
+        return cross
     if candidates[winner] is rectangular:
         return wide
     if candidates[winner] is pipeline:
