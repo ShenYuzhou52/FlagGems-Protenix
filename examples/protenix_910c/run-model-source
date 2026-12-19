@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Installed beside run-model on the 910C host. The original image is left intact.
+set -eu
+base=${PROTENIX_PROJECT_ROOT:-$(cd "$(dirname "$0")" && pwd)}
+[[ ${1:-} == protenix ]] || { echo 'Usage: run-model-source protenix COMMAND ...' >&2; exit 2; }
+shift
+dev=${NPU_DEVICE:?set NPU_DEVICE to the allocated logical device}
+[[ "$dev" =~ ^[0-9]+$ && -c /dev/davinci$dev ]]
+exec docker run --rm -i --runtime=runc \
+    --device="/dev/davinci$dev" --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/dcmi:/usr/local/dcmi:ro \
+    -v /usr/local/sbin/npu-smi:/usr/local/bin/npu-smi:ro -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+    -v "$base:/project" -w "${PROTENIX_MODEL_ROOT:-/project/work/protenix}" \
+    -e PROTENIX_COMMON_EAGER -e PROTENIX_MODEL_ROOT -e PROTENIX_FLAGGEMS_ROOT -e PROTENIX_FLAGGEMS \
+    -e XDG_CACHE_HOME=/project/work/protenix/cache \
+    -e TRITON_CACHE_DIR=/project/work/protenix/cache/source-cann900/triton \
+    -e FLAGGEMS_CACHE_DIR=/project/work/protenix/cache/source-cann900/gems \
+    -e LAYERNORM_TYPE=torch -e OMP_NUM_THREADS=2 --entrypoint /bin/bash \
+    "$(cat "$base/env/image-source-id")" -c '
+        source /usr/local/Ascend/cann-9.0.0/set_env.sh
+        export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:$LD_LIBRARY_PATH
+        cann_python=${PYTHONPATH:-}
+        source /project/work/baseline/profile910c/source_stack.sh
+        export PYTHONPATH=$PYTHONPATH${cann_python:+:$cann_python}
+        exec "$@"' bash "$@"

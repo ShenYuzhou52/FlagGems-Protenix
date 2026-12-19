@@ -1,0 +1,1925 @@
+diff --git a/protenix/data/core/parser.py b/protenix/data/core/parser.py
+index fbe185e105dd37d9e94dfc80a2e16db462557596..11f740f59e9ba4f28afe15bc536b49d49a3b0b0e 100644
+--- a/protenix/data/core/parser.py
++++ b/protenix/data/core/parser.py
+@@ -3015,12 +3015,17 @@ class AddAtomArrayAnnot(object):
+         """
+         # pre-defined atom name order for tokatom_idx
+         tokatom_idx_list = []
+-        for atom in atom_array:
+-            atom_name_position = RES_ATOMS_DICT.get(atom.res_name, None)
+-            if atom.mol_type == "ligand" or atom_name_position is None:
++        if len(atom_array) == 0:
++            atom_array.set_annotation("tokatom_idx", tokatom_idx_list)
++            return atom_array
++        for res_name, mol_type, atom_name in zip(
++            atom_array.res_name, atom_array.mol_type, atom_array.atom_name
++        ):
++            atom_name_position = RES_ATOMS_DICT.get(res_name)
++            if mol_type == "ligand" or atom_name_position is None:
+                 tokatom_idx = 0
+             else:
+-                tokatom_idx = atom_name_position[atom.atom_name]
++                tokatom_idx = atom_name_position[atom_name]
+             tokatom_idx_list.append(tokatom_idx)
+         atom_array.set_annotation("tokatom_idx", tokatom_idx_list)
+         return atom_array
+diff --git a/protenix/data/msa/alignment_rows.cpp b/protenix/data/msa/alignment_rows.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb0db6cefd0296fce281f05ae5225a6192caa9dc
+--- /dev/null
++++ b/protenix/data/msa/alignment_rows.cpp
+@@ -0,0 +1,50 @@
++// Streaming conversion of ASCII alignments. The Python caller owns the
++// encoding table and defines the reference width. No state survives a call.
++#include <pybind11/numpy.h>
++#include <pybind11/pybind11.h>
++#include <cstdint>
++#include <limits>
++#include <string>
++
++namespace py = pybind11;
++using Array = py::array_t<int32_t, py::array::c_style>;
++
++static py::tuple encode(const py::sequence &sequences, const Array &lookup, py::ssize_t columns) {
++  const auto count = static_cast<py::ssize_t>(py::len(sequences));
++  if (columns < 0 || lookup.ndim() != 1 || lookup.size() != 128 ||
++      (columns && count > std::numeric_limits<py::ssize_t>::max() / columns / 4))
++    throw py::value_error("Invalid alignment size or lookup table");
++  Array values({count, columns}), gaps({count, columns});
++  auto chars = values.mutable_unchecked<2>();
++  auto dels = gaps.mutable_unchecked<2>();
++  auto table = lookup.unchecked<1>();
++  for (py::ssize_t i = 0; i < count; ++i) {
++    const auto row = sequences[i].attr("encode")("ascii").cast<std::string>();
++    if (row.size() > size_t(std::numeric_limits<int32_t>::max()))
++      throw py::value_error("Alignment row too long");
++    int32_t skipped = 0;
++    py::ssize_t j = 0;
++    for (unsigned char x : row) {
++      if (j == columns) break;
++      if (x >= 128) throw py::value_error("Non-ASCII alignment byte");
++      int32_t code = table(x);
++      if (code < 0) {
++        ++skipped;
++        continue;
++      }
++      chars(i, j) = code;
++      dels(i, j) = skipped;
++      skipped = 0;
++      ++j;
++    }
++    for (; j < columns; ++j) {
++      chars(i, j) = 0;
++      dels(i, j) = 0;
++    }
++  }
++  return py::make_tuple(values, gaps);
++}
++
++PYBIND11_MODULE(_alignment_rows, module) {
++  module.def("encode", &encode);
++}
+diff --git a/protenix/data/msa/msa_utils.py b/protenix/data/msa/msa_utils.py
+index f2d8c95d0a4ee152a56fcd4234d48a86d7d57223..79ecdb32483bc9e922f654a70691a4cdd1366265 100644
+--- a/protenix/data/msa/msa_utils.py
++++ b/protenix/data/msa/msa_utils.py
+@@ -31,6 +31,11 @@ from protenix.data.constants import (
+ from protenix.data.tools.common import parse_fasta
+ from protenix.utils.logger import get_logger
+
++try:
++    from ._alignment_rows import encode as _encode_rows
++except ImportError:
++    _encode_rows = None
++
+ logger = get_logger(__name__)
+
+ # Type Aliases
+@@ -101,6 +106,10 @@ class MSACore:
+             lut[ord(char)] = val
+
+         rows, cols = len(sequences), sum(1 for c in sequences[0] if c in cmap)
++        # Optional CPU extension. Use the same mapping and width as the
++        # reference, with no caching across chains or sampling requests.
++        if _encode_rows is not None and isinstance(sequences, (list, tuple)):
++            return _encode_rows(sequences, lut, cols)
+         msa_arr = np.zeros((rows, cols), dtype=np.int32)
+         del_arr = np.zeros((rows, cols), dtype=np.int32)
+
+diff --git a/protenix/data/pipeline/dataset.py b/protenix/data/pipeline/dataset.py
+index fa3bf47e4ba62e047ce92a739daf26509c2b011d..a38308ba535a69bac1f23498b9395ec87040e690 100644
+--- a/protenix/data/pipeline/dataset.py
++++ b/protenix/data/pipeline/dataset.py
+@@ -564,7 +564,8 @@ class BaseSingleDataset(Dataset):
+
+         # Add chain level chain_id
+         asymn_id_to_chain_id = {
+-            atom.asym_id_int: atom.chain_id for atom in cropped_atom_array
++            asym_id: chain_id
++            for asym_id, chain_id in zip(cropped_atom_array.asym_id_int, cropped_atom_array.chain_id)
+         }
+         chain_id_list = [
+             asymn_id_to_chain_id[asymn_id_int]
+diff --git a/protenix/data/tokenizer.py b/protenix/data/tokenizer.py
+index ad4cf98c3edca46a021fd34338e89f6cca510469..1b11375405668b5cbc77c46c016e9d35bec1aa65 100644
+--- a/protenix/data/tokenizer.py
++++ b/protenix/data/tokenizer.py
+@@ -118,40 +118,33 @@ class AtomArrayTokenizer(object):
+            list : a list of Token object.
+         """
+         tokens = []
+-        total_atom_num = 0
+-        for res in struc.residue_iter(self.atom_array):
+-            atom_num = len(res)
+-            first_atom = res[0]
+-            res_name = first_atom.res_name
+-            mol_type = first_atom.mol_type
++        atoms = self.atom_array
++        if len(atoms) == 0:
++            return tokens
++        starts = struc.get_residue_starts(atoms, add_exclusive_stop=True).tolist()
++        names = atoms.atom_name
++        res_names = atoms.res_name
++        mol_types = atoms.mol_type
++        for start, end in zip(starts, starts[1:]):
++            res_name = res_names[start]
++            mol_type = mol_types[start]
+             res_token = STD_RESIDUES.get(res_name, None)
+             if res_token is not None and mol_type != "ligand":
+                 # for std residues
+                 token = Token(res_token)
+-                atom_indices = [
+-                    i for i in range(total_atom_num, total_atom_num + atom_num)
+-                ]
+-                atom_names = [self.atom_array[i].atom_name for i in atom_indices]
+-                token.atom_indices = atom_indices
+-                token.atom_names = atom_names
++                token.atom_indices = list(range(start, end))
++                token.atom_names = list(names[start:end])
+                 tokens.append(token)
+-                total_atom_num += atom_num
+             else:
+                 # for ligand and non-std residues
+-                for atom in res:
+-                    atom_elem = atom.element
++                for index, atom_elem in enumerate(atoms.element[start:end], start):
+                     atom_token = ELEMS.get(atom_elem, None)
+                     if atom_token is None:
+                         raise ValueError(f"Unknown atom element: {atom_elem}")
+                     token = Token(atom_token)
+-                    token.atom_indices = [total_atom_num]
+-                    token.atom_names = [
+-                        self.atom_array[token.atom_indices[0]].atom_name
+-                    ]
++                    token.atom_indices = [index]
++                    token.atom_names = [names[index]]
+                     tokens.append(token)
+-                    total_atom_num += 1
+-
+-        assert total_atom_num == len(self.atom_array)
+         return tokens
+
+     def _set_token_annotations(self, token_array: TokenArray) -> TokenArray:
+diff --git a/protenix/model/generator.py b/protenix/model/generator.py
+index 187897dbf235a6b0f15bf37496e3456525572376..eea64e7569dde394abec970f90eee3e5491c5508 100644
+--- a/protenix/model/generator.py
++++ b/protenix/model/generator.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
++import os
++from functools import partial
+ from typing import Any, Callable, Optional
+
+ import torch
+@@ -185,6 +187,12 @@ def sample_diffusion(
+     if tfg_cfg.enable:
+         logger.info("Guidance is enabled.")
+         tfg = TFGEngine(tfg_cfg, device=device, dtype=dtype)
++    elif (os.environ.get("PROTENIX_NPU_CACHE_PAIR_BIAS") == "1"
++          and device.type == "npu" and pair_z is not None
++          and not getattr(denoise_net, "training", True)
++          and not torch.is_grad_enabled() and not enable_efficient_fusion):
++        # Scope the cache to one sampling request with fixed pair conditioning.
++        denoise_net = partial(denoise_net, token_pair_bias_cache={})
+
+     def _chunk_sample_diffusion(chunk_n_sample, inplace_safe):
+         # init noise
+diff --git a/protenix/model/modules/diffusion.py b/protenix/model/modules/diffusion.py
+index a4e5cf4e71409b70c6bb0d4cd93530b1555d9811..db708b2a4582787f3435f480e7d6d956de49e620 100644
+--- a/protenix/model/modules/diffusion.py
++++ b/protenix/model/modules/diffusion.py
+@@ -337,6 +337,7 @@ class DiffusionModule(nn.Module):
+         chunk_size: Optional[int] = None,
+         use_conditioning: bool = True,
+         enable_efficient_fusion: bool = False,
++        token_pair_bias_cache: Optional[dict] = None,
+     ) -> torch.Tensor:
+         """The raw network to be trained.
+         As in EDM equation (7), this is F_theta(c_in * x, c_noise(sigma)).
+@@ -474,6 +475,7 @@ class DiffusionModule(nn.Module):
+             inplace_safe=inplace_safe,
+             chunk_size=chunk_size,
+             enable_efficient_fusion=enable_efficient_fusion,
++            token_pair_bias_cache=token_pair_bias_cache,
+         )
+
+         a_token = self.layernorm_a(a_token)
+@@ -520,6 +522,7 @@ class DiffusionModule(nn.Module):
+         chunk_size: Optional[int] = None,
+         use_conditioning: bool = True,
+         enable_efficient_fusion: bool = False,
++        token_pair_bias_cache: Optional[dict] = None,
+     ) -> torch.Tensor:
+         """One step denoise: x_noisy, noise_level -> x_denoised
+
+@@ -576,6 +579,7 @@ class DiffusionModule(nn.Module):
+             chunk_size=chunk_size,
+             use_conditioning=use_conditioning,
+             enable_efficient_fusion=enable_efficient_fusion,
++            token_pair_bias_cache=token_pair_bias_cache,
+         )
+
+         # Rescale updates to positions and combine with input positions
+diff --git a/protenix/model/modules/eager_token.cpp b/protenix/model/modules/eager_token.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ebfe0ead2c6fac1268ac8a2aded4c0ce9ea4da0
+--- /dev/null
++++ b/protenix/model/modules/eager_token.cpp
+@@ -0,0 +1,57 @@
++// Eager ATen implementation of the dense, conditioned diffusion token block.
++// All tensor operations still go through the ordinary dispatcher on each call.
++#include <ATen/ATen.h>
++#include <ATen/ScalarOps.h>
++#include <ATen/core/grad_mode.h>
++#include <torch/library.h>
++#include <cmath>
++
++namespace {
++using at::Tensor;
++using at::TensorList;
++Tensor norm(const Tensor& x, const Tensor& w, double eps) {
++  if (!w.defined()) return at::layer_norm(x, {x.size(-1)}, std::nullopt, std::nullopt, eps);
++  return at::layer_norm(x, {x.size(-1)}, w, std::nullopt, eps);
++}
++Tensor condition(const Tensor& x, const Tensor& s, TensorList w, double eps) {
++  auto a = norm(x, {}, eps);
++  auto c = norm(s, w[0], eps);
++  auto gate = at::sigmoid(at::linear(c, w[1], w[2]));
++  auto base = at::mul(gate, a);
++  return at::add(base, at::linear(c, w[3]));
++}
++Tensor forward(const Tensor& a, const Tensor& s, const Tensor& z, TensorList w,
++               int64_t heads, double eps, bool inplace) {
++  TORCH_CHECK(!at::GradMode::is_enabled() && w.size() == 23 && heads > 0 &&
++              a.dim() == 3 && a.size(2) % heads == 0 && s.dim() == 3 && z.dim() == 4);
++  auto x = condition(a, s, w.slice(0, 4), eps);
++  // Recalculate the pair bias every time, even for identical input storage.
++  auto bias = at::linear(norm(z, w[4], eps), w[5]).permute({0, 3, 1, 2});
++  const auto shape = std::array<int64_t, 4>{a.size(0), a.size(1), heads, a.size(-1) / heads};
++  auto q = at::linear(x, w[6], w[7]).view(shape).transpose(1, 2);
++  auto k = at::linear(x, w[8]).view(shape).transpose(1, 2);
++  auto v = at::linear(x, w[9]).view(shape).transpose(1, 2);
++  q = at::div(q, at::native::wrapped_scalar_tensor(at::Scalar(std::sqrt(double(shape[3])))));
++  auto o = at::scaled_dot_product_attention(q, k, v, bias, 0., false, 1.);
++  auto g = at::sigmoid(at::linear(x, w[10])).view(shape);
++  auto value = at::mul(o.transpose(1, 2), g).flatten(-2);
++  auto residual = at::linear(value, w[11]);
++  auto gate = at::sigmoid(at::linear(s, w[12], w[13]));
++  if (inplace) {
++    residual.mul_(gate);
++    residual.add_(a);
++  } else {
++    residual = at::add(at::mul(gate, residual), a);
++  }
++  auto t = condition(residual, s, w.slice(14, 4), eps);
++  auto act = at::silu(at::linear(t, w[18]));
++  auto b = at::mul(act, at::linear(t, w[19]));
++  auto scale = at::sigmoid(at::linear(s, w[21], w[22]));
++  return at::add(at::mul(scale, at::linear(b, w[20])), residual);
++}
++} // namespace
++
++TORCH_LIBRARY_FRAGMENT(protenix_eager, m) {
++  m.def("token_block(Tensor a, Tensor s, Tensor z, Tensor[] params, int heads, float eps, bool inplace) -> Tensor");
++  m.impl("token_block", c10::DispatchKey::CompositeImplicitAutograd, TORCH_FN(forward));
++}
+diff --git a/protenix/model/modules/eager_token.py b/protenix/model/modules/eager_token.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8595d204579064b8aea3369a7884d8898208db3a
+--- /dev/null
++++ b/protenix/model/modules/eager_token.py
+@@ -0,0 +1,105 @@
++"""Optional eager ATen frontend for dense FP32 diffusion token blocks."""
++from pathlib import Path
++
++import torch
++from torch import nn
++
++from protenix.model.triangular.layers import OpenFoldLayerNorm
++from .primitives import BiasInitLinear, Linear
++
++
++def _load():
++    path = Path(__file__).with_name("libeager_token.so")
++    if not path.is_file():
++        return None
++    try:
++        torch.ops.load_library(str(path))
++    except OSError:
++        return None
++    return torch.ops.protenix_eager.token_block.default
++
++
++_token = _load()
++
++
++def _conditioning(layer):
++    return (
++        layer.layernorm_s.weight,
++        layer.linear_s.weight,
++        layer.linear_s.bias,
++        layer.linear_nobias_s.weight,
++    )
++
++
++def token_forward(block, a, s, z, inplace):
++    """Read the current parameters on each call. Never retain conditioning data."""
++    if (
++        _token is None
++        or block.training
++        or not torch.is_inference_mode_enabled()
++        or torch.is_grad_enabled()
++        or a.device.type != "npu"
++        or torch.is_autocast_enabled("npu")
++        or a.ndim != 3
++        or s.ndim != 3
++        or z.ndim != 4
++        or a.dtype != torch.float32
++        or s.dtype != a.dtype
++        or z.dtype != a.dtype
++        or s.device != a.device
++        or z.device != a.device
++        or type(block.drop_path) is not nn.Identity
++        or nn.modules.module._global_forward_hooks
++        or nn.modules.module._global_forward_pre_hooks
++    ):
++        return None
++    p, f = block.attention_pair_bias, block.conditioned_transition_block
++    if p.cross_attention_mode or not p.has_s:
++        return None
++    x, t, q = p.layernorm_a, f.adaln, p.attention
++    if (
++        not q.use_efficient_implementation
++        or not q.gating
++        or type(q.sigmoid) is not nn.Sigmoid
++        or q.num_heads * q.c_hidden != a.shape[-1]
++        or x.layernorm_a.weight is not None
++        or t.layernorm_a.weight is not None
++    ):
++        return None
++    norms = (x.layernorm_a, x.layernorm_s, t.layernorm_a, t.layernorm_s, p.layernorm_z)
++    if any(type(n) is not OpenFoldLayerNorm or n.bias is not None for n in norms):
++        return None
++    eps = norms[0].eps
++    if any(n.eps != eps for n in norms):
++        return None
++    # Inspect the current module tree without allocating qualified names.
++    # Do not cache module or tensor identities across calls.
++    modules = [block]
++    for module in modules:
++        state = vars(module)
++        if state["_forward_hooks"] or state["_forward_pre_hooks"] or "forward" in state:
++            return None
++        if state["_modules"]:
++            modules.extend(child for child in state["_modules"].values() if child is not None)
++        if isinstance(module, nn.Linear) and (
++            type(module) not in (Linear, BiasInitLinear) or module.precision is not None
++        ):
++            return None
++    if any(layer.bias is not None for layer in (
++        x.linear_nobias_s, t.linear_nobias_s, p.linear_nobias_z,
++        q.linear_k, q.linear_v, q.linear_g, q.linear_o,
++        f.linear_nobias_a1, f.linear_nobias_a2, f.linear_nobias_b,
++    )):
++        return None
++    params = [
++        *_conditioning(x),
++        p.layernorm_z.weight, p.linear_nobias_z.weight,
++        q.linear_q.weight, q.linear_q.bias, q.linear_k.weight, q.linear_v.weight,
++        q.linear_g.weight, q.linear_o.weight, p.linear_a_last.weight, p.linear_a_last.bias,
++        *_conditioning(t),
++        f.linear_nobias_a1.weight, f.linear_nobias_a2.weight, f.linear_nobias_b.weight,
++        f.linear_s.weight, f.linear_s.bias,
++    ]
++    if any(v is None or v.dtype != a.dtype for v in params):
++        return None
++    return _token(a, s, z, params, q.num_heads, eps, inplace)
+diff --git a/protenix/model/modules/embedders.py b/protenix/model/modules/embedders.py
+index 6fe454205642ba96002d84fc1f953f1cb6b3d369..8db89850a5613ff43914a5fe31cdce14f3f01c8a 100644
+--- a/protenix/model/modules/embedders.py
++++ b/protenix/model/modules/embedders.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
++import os
+ from typing import Any, Optional
+
+ import torch
+@@ -20,6 +21,7 @@ import torch.nn.functional as F
+
+ from protenix.model.modules.primitives import LinearNoBias
+ from protenix.model.modules.transformer import AtomAttentionEncoder
++from protenix.utils.flaggems import ascend_pair_masks_kernel
+ from protenix.utils.logger import get_logger
+
+ logger = get_logger(__name__)
+@@ -156,15 +158,20 @@ class RelativePositionEncoding(nn.Module):
+             token_index = input_feature_dict["token_index"]
+             sym_id = input_feature_dict["sym_id"]
+
+-            b_same_chain = (
+-                asym_id[..., :, None] == asym_id[..., None, :]
+-            ).long()  # [..., N_token, N_token]
+-            b_same_residue = (
+-                residue_index[..., :, None] == residue_index[..., None, :]
+-            ).long()  # [..., N_token, N_token]
+-            b_same_entity = (
+-                entity_id[..., :, None] == entity_id[..., None, :]
+-            ).long()  # [..., N_token, N_token]
++            ids = (asym_id, residue_index, entity_id)
++            if (
++                asym_id.device.type == "npu"
++                and os.environ.get("PROTENIX_FLAGGEMS_PAIR_MASKS") == "1"
++                and os.environ.get("PROTENIX_FLAGGEMS", "off").strip() not in ("", "off", "torch_npu")
++                and all(x.ndim == 1 and x.shape == asym_id.shape and x.device == asym_id.device
++                        and x.dtype in (torch.int32, torch.int64) for x in ids)
++                and 3 * asym_id.numel() ** 2 < 2**31
++            ):
++                b_same_chain, b_same_residue, b_same_entity = ascend_pair_masks_kernel()(*ids)
++            else:
++                b_same_chain, b_same_residue, b_same_entity = (
++                    (x[..., :, None] == x[..., None, :]).long() for x in ids
++                )
+             d_residue = torch.clip(
+                 input=residue_index[..., :, None]
+                 - residue_index[..., None, :]
+diff --git a/protenix/model/modules/primitives.py b/protenix/model/modules/primitives.py
+index 11912808123500a5c938d05613ebfa74d8c57de0..5e6f9b4841ea141db7fc865cb86744a45f875970 100644
+--- a/protenix/model/modules/primitives.py
++++ b/protenix/model/modules/primitives.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+
+ import math
++import os
+ from functools import partial
+ from typing import Any, Optional, Union
+
+@@ -29,6 +30,8 @@ from protenix.model.utils import (
+     reshape_at_dim,
+ )
+
++USE_ASCEND_FUSED_GATES = os.environ.get("PROTENIX_ASCEND_FUSED_GATES") == "1"
++
+
+ class Linear(nn.Linear):
+     """Linear module with customized initialization.
+@@ -133,6 +136,10 @@ class AdaptiveLayerNorm(nn.Module):
+         """
+         a = self.layernorm_a(a)
+         s = self.layernorm_s(s)
++        if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
++            from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
++
++            return gated_update(a, self.linear_s(s), self.linear_nobias_s(s))
+         a = torch.sigmoid(self.linear_s(s)) * a + self.linear_nobias_s(s)
+         return a
+
+diff --git a/protenix/model/modules/transformer.py b/protenix/model/modules/transformer.py
+index 3ce683bbe10d9495e0b082b630ea79b778bdd17b..a4476cb9e8ea62d9e441529faf078b3305e13b4d 100644
+--- a/protenix/model/modules/transformer.py
++++ b/protenix/model/modules/transformer.py
+@@ -20,6 +20,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+
+ from protenix.model.modules.primitives import (
++    USE_ASCEND_FUSED_GATES,
+     AdaptiveLayerNorm,
+     Attention,
+     BiasInitLinear,
+@@ -156,6 +157,9 @@ class AttentionPairBias(nn.Module):
+         )
+         return q
+
++    def project_pair_bias(self, z: torch.Tensor) -> torch.Tensor:
++        return permute_final_dims(self.linear_nobias_z(self.layernorm_z(z)), [2, 0, 1])
++
+     def standard_multihead_attention(
+         self,
+         q: torch.Tensor,
+@@ -188,10 +192,7 @@ class AttentionPairBias(nn.Module):
+             ]
+             bias = F.conv2d(z, weight)
+         else:
+-            bias = self.linear_nobias_z(self.layernorm_z(z))
+-            bias = permute_final_dims(
+-                bias, [2, 0, 1]
+-            )  # [..., n_heads, N_token, N_token]
++            bias = self.project_pair_bias(z)
+
+         # Line 11: Multi-head attention with attention bias & gating (and optionally local attention)
+         q = self.attention(q_x=q, kv_x=kv, attn_bias=bias, inplace_safe=inplace_safe)
+@@ -208,6 +209,7 @@ class AttentionPairBias(nn.Module):
+         inplace_safe: bool = False,
+         chunk_size: Optional[int] = None,
+         enable_efficient_fusion: bool = False,
++        pair_bias: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """Details are given in local_forward and standard_forward"""
+         # Input projections
+@@ -235,6 +237,9 @@ class AttentionPairBias(nn.Module):
+                 inplace_safe=inplace_safe,
+                 chunk_size=chunk_size,
+             )
++        elif pair_bias is not None:
++            a = self.attention(q_x=a, kv_x=kv if self.cross_attention_mode else a,
++                               attn_bias=pair_bias, inplace_safe=inplace_safe)
+         else:
+             a = self.standard_multihead_attention(
+                 a,
+@@ -246,7 +251,11 @@ class AttentionPairBias(nn.Module):
+
+         # Output projection (from adaLN-Zero [27])
+         if self.has_s:
+-            if inplace_safe:
++            if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
++                from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
++
++                a = gated_update(a, self.linear_a_last(s), inplace=inplace_safe)
++            elif inplace_safe:
+                 a *= torch.sigmoid(self.linear_a_last(s))
+             else:
+                 a = torch.sigmoid(self.linear_a_last(s)) * a
+@@ -310,6 +319,7 @@ class DiffusionTransformerBlock(nn.Module):
+         inplace_safe: bool = False,
+         chunk_size: Optional[int] = None,
+         enable_efficient_fusion: bool = False,
++        pair_bias: Optional[torch.Tensor] = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """
+         Args:
+@@ -331,6 +341,21 @@ class DiffusionTransformerBlock(nn.Module):
+                 - s: the single embedding [..., N, c_s]
+                 - z: the pair embedding
+         """
++        if (
++            n_queries is None
++            and n_keys is None
++            and pair_bias is None
++            and not enable_efficient_fusion
++            and not USE_ASCEND_FUSED_GATES
++            and a.device.type == "npu"
++            and torch.is_inference_mode_enabled()
++        ):
++            from .eager_token import token_forward
++
++            value = token_forward(self, a, s, z, inplace_safe)
++            if value is not None:
++                return value, s, z
++
+         attn_out = self.drop_path(
+             self.attention_pair_bias(
+                 a=a,
+@@ -341,6 +366,7 @@ class DiffusionTransformerBlock(nn.Module):
+                 inplace_safe=inplace_safe,
+                 chunk_size=chunk_size,
+                 enable_efficient_fusion=enable_efficient_fusion,
++                pair_bias=pair_bias,
+             )
+         )
+         if inplace_safe:
+@@ -434,6 +460,7 @@ class DiffusionTransformer(nn.Module):
+         inplace_safe: bool = False,
+         chunk_size: Optional[int] = None,
+         enable_efficient_fusion: bool = False,
++        token_pair_bias_cache: Optional[dict] = None,
+     ) -> torch.Tensor:
+         """
+                 Args:
+@@ -458,6 +485,13 @@ class DiffusionTransformer(nn.Module):
+             chunk_size=chunk_size,
+             enable_efficient_fusion=enable_efficient_fusion,
+         )
++        if token_pair_bias_cache is not None:
++            if "layers" not in token_pair_bias_cache:
++                token_pair_bias_cache["layers"] = tuple(
++                    block.attention_pair_bias.project_pair_bias(z) for block in self.blocks
++                )
++            blocks = [partial(fn, pair_bias=bias)
++                      for fn, bias in zip(blocks, token_pair_bias_cache["layers"], strict=True)]
+         blocks_per_ckpt = self.blocks_per_ckpt
+         if not torch.is_grad_enabled():
+             blocks_per_ckpt = None
+@@ -590,6 +624,10 @@ class ConditionedTransitionBlock(nn.Module):
+         a = self.adaln(a, s)
+         b = F.silu((self.linear_nobias_a1(a))) * self.linear_nobias_a2(a)
+         # Output projection (from adaLN-Zero [27])
++        if USE_ASCEND_FUSED_GATES and a.device.type == "npu" and not torch.is_grad_enabled():
++            from flag_gems.runtime.backend._ascend.fused.protenix_diffusion_gate import gated_update
++
++            return gated_update(self.linear_nobias_b(b), self.linear_s(s))
+         a = torch.sigmoid(self.linear_s(s)) * self.linear_nobias_b(b)
+         return a
+
+diff --git a/protenix/model/protenix.py b/protenix/model/protenix.py
+index ed1b5d3fe85f53d3160f5cfdee36bcd2a1ad5899..f6e48f844d419d5643615c17180b333aa5dcc0b9 100644
+--- a/protenix/model/protenix.py
++++ b/protenix/model/protenix.py
+@@ -93,6 +93,11 @@ class Protenix(nn.Module):
+     Implements Algorithm 1 [Main Inference/Train Loop] in AF3
+     """
+
++    @staticmethod
++    def _omit_unused_tiny_esm(module, state_dict, prefix, *args):
++        # The official non-ESM Tiny checkpoint includes this unused projection.
++        state_dict.pop(prefix + "linear_esm.weight", None)
++
+     def __init__(self, configs: Any) -> None:
+         super(Protenix, self).__init__()
+         self.configs = configs
+@@ -121,6 +126,10 @@ class Protenix(nn.Module):
+         self.input_embedder = InputFeatureEmbedder(
+             **configs.model.input_embedder, esm_configs=esm_configs
+         )
++        if configs.get("model_name") == "protenix_tiny_default_v0.5.0" and not hasattr(
++            self.input_embedder, "linear_esm"
++        ):
++            self.input_embedder.register_load_state_dict_pre_hook(self._omit_unused_tiny_esm)
+         self.relative_position_encoding = RelativePositionEncoding(
+             **configs.model.relative_position_encoding
+         )
+diff --git a/protenix/model/triangular/layers.py b/protenix/model/triangular/layers.py
+index d4ff17a07008e4aee854876689e617fdd350b914..f8c2fd2a39a251b82d1fe60220f66de7d33b0a98 100644
+--- a/protenix/model/triangular/layers.py
++++ b/protenix/model/triangular/layers.py
+@@ -273,7 +273,7 @@ def softmax_no_cast(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
+
+
+ # @torch.jit.script
+-def _attention(
++def _attention_reference(
+     query: torch.Tensor,
+     key: torch.Tensor,
+     value: torch.Tensor,
+@@ -296,6 +296,23 @@ def _attention(
+     return a
+
+
++def _triangle_reference(query, key, value, mask, bias):
++    return _attention_reference(query, key, value, [mask, bias])
++
++
++if os.environ.get("PROTENIX_TRIANGLE_TWO_BIAS") == "1":
++    _triangle_lib = torch.library.Library("protenix_triangle", "FRAGMENT")
++    _triangle_lib.define("attention(Tensor query, Tensor key, Tensor value, Tensor mask, Tensor bias) -> Tensor")
++    _triangle_lib.impl("attention", _triangle_reference, "CompositeImplicitAutograd")
++
++    def _attention(query, key, value, biases):
++        if len(biases) == 2 and not torch.is_grad_enabled() and query.dtype == torch.float32:
++            return torch.ops.protenix_triangle.attention(query, key, value, *biases)
++        return _attention_reference(query, key, value, biases)
++else:
++    _attention = _attention_reference
++
++
+ class Attention(nn.Module):
+     """
+     Standard multi-head attention using AlphaFold's default layer
+diff --git a/protenix/model/triangular/triangular.py b/protenix/model/triangular/triangular.py
+index 69dffd3fa6ae0d16b6c6247ee60aa670e76650cc..55e0c2a9d90e3230e8c2cb5951397622d2b5e2f9 100644
+--- a/protenix/model/triangular/triangular.py
++++ b/protenix/model/triangular/triangular.py
+@@ -14,6 +14,7 @@
+ # Copyright 2021 AlQuraishi Laboratory
+
+
++import os
+ from abc import ABC, abstractmethod
+ from functools import partial, partialmethod
+ from typing import List, Optional
+@@ -196,6 +197,32 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
+             self.c_z, self.c_hidden, bias=False, init="gating"
+         )
+
++    def _unmasked_fp32_update(self, z: torch.Tensor, inplace_safe: bool, with_add: bool):
++        norm = self.layer_norm_in(z)
++        if inplace_safe:
++            from flag_gems.runtime.backend._ascend.fused.triangle_gate_layout import pack_unmasked_pair
++
++            # All five bias-free projections consume the same normalized pair.
++            # Read the current weights every call, including after a checkpoint load.
++            weights = torch.cat((self.linear_a_g.weight, self.linear_b_g.weight, self.linear_g.weight,
++                                 self.linear_a_p.weight, self.linear_b_p.weight))
++            projected = nn.functional.linear(norm, weights)
++            gates, values = projected.split((3 * self.c_hidden, 2 * self.c_hidden), dim=-1)
++            gate_a, gate_b, output_gate = self.sigmoid(gates).chunk(3, dim=-1)
++            value_a, value_b = values.chunk(2, dim=-1)
++            a, b = pack_unmasked_pair(gate_a, value_a, gate_b, value_b)
++            left, right = (a, b.transpose(1, 2)) if self._outgoing else (a.transpose(1, 2), b)
++            product = torch.bmm(left, right).permute(1, 2, 0)
++        else:
++            a = self.sigmoid(self.linear_a_g(norm)) * self.linear_a_p(norm)
++            b = self.sigmoid(self.linear_b_g(norm)) * self.linear_b_p(norm)
++            product = self._combine_projections(a, b)
++            output_gate = self.sigmoid(self.linear_g(norm))
++        update = self.linear_z(self.layer_norm_out(product)) * output_gate
++        if inplace_safe:
++            return z.add_(update) if with_add else z.copy_(update)
++        return update
++
+     def _inference_forward(
+         self,
+         z: torch.Tensor,
+@@ -517,6 +544,46 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
+             else:
+                 return z
+         elif (triangle_multiplicative == "torch") or (self.c_z != self.c_hidden):
++            layout = os.environ.get("PROTENIX_TRIANGLE_GATE_LAYOUT") if z.device.type == "npu" else None
++            if (layout == "3" and mask is None and z.dtype == torch.float32
++                    and (not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") == torch.float32)
++                    and (not inplace_safe or (z.shape == (76, 76, 128) and self.c_hidden == 128
++                         and not torch.is_grad_enabled()
++                         and _inplace_chunk_size is not None and _inplace_chunk_size >= z.shape[0]))):
++                return self._unmasked_fp32_update(z, inplace_safe, _add_with_inplace)
++            if (self._outgoing and z.device.type == "npu"
++                    and layout in ("1", "2")
++                    and z.shape == (76, 76, 128) and self.c_hidden == 128
++                    and z.dtype == torch.float32
++                    and (not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") == torch.float32)
++                    and (mask is None or (
++                        not inplace_safe and mask.shape == z.shape[:2] and mask.is_contiguous()
++                        and mask.dtype in (torch.bool, torch.float32) and not mask.requires_grad))
++                    and (not inplace_safe or (not torch.is_grad_enabled()
++                         and _inplace_chunk_size is not None and _inplace_chunk_size >= z.shape[0]))):
++                from flag_gems.runtime.backend._ascend.fused.triangle_gate_layout import (
++                    pack_unmasked_pair,
++                    triangle_gate_layout,
++                )
++
++                norm = self.layer_norm_in(z)
++                if layout == "2" and inplace_safe and mask is None:
++                    a, b = pack_unmasked_pair(
++                        self.sigmoid(self.linear_a_g(norm)), self.linear_a_p(norm),
++                        self.sigmoid(self.linear_b_g(norm)), self.linear_b_p(norm),
++                    )
++                else:
++                    pair_mask = z.new_ones((*z.shape[:2], 1)) if mask is None else mask.unsqueeze(-1)
++                    a = triangle_gate_layout(self.sigmoid(self.linear_a_g(norm)), self.linear_a_p(norm),
++                                             pair_mask, tiled_backward=layout == "2")
++                    b = triangle_gate_layout(self.sigmoid(self.linear_b_g(norm)), self.linear_b_p(norm),
++                                             pair_mask, tiled_backward=layout == "2")
++                product = torch.bmm(a, b.transpose(1, 2)).permute(1, 2, 0)
++                update = self.linear_z(self.layer_norm_out(product)) * self.sigmoid(self.linear_g(norm))
++                if inplace_safe:
++                    return z.add_(update) if _add_with_inplace else z.copy_(update)
++                return update
++
+             if inplace_safe:
+                 x = self._inference_forward(
+                     z,
+@@ -535,15 +602,12 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
+                 z_in = z.clone()
+
+             z = self.layer_norm_in(z)
+-            a = mask
+-            a = a * self.sigmoid(self.linear_a_g(z))
++            a = mask * self.sigmoid(self.linear_a_g(z))
+             a = a * self.linear_a_p(z)
+-            b = mask
+-            b = b * self.sigmoid(self.linear_b_g(z))
++            b = mask * self.sigmoid(self.linear_b_g(z))
+             b = b * self.linear_b_p(z)
+
+-            # Prevents overflow of torch.matmul in combine projections in
+-            # reduced-precision modes
++            # Prevents overflow in the reduced-precision contraction.
+             a_std = a.std()
+             b_std = b.std()
+             if is_fp16_enabled() and a_std != 0.0 and b_std != 0.0:
+diff --git a/protenix/utils/ascend_compat.py b/protenix/utils/ascend_compat.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e05dfb88601370173cad34c737701bb304ac8992
+--- /dev/null
++++ b/protenix/utils/ascend_compat.py
+@@ -0,0 +1,35 @@
++"""Ascend compatibility operations used by the single-device Protenix baseline."""
++import torch
++
++_cdist = torch.cdist
++_svd = torch.linalg.svd
++_unfold = torch.Tensor.unfold
++
++
++def cdist(x1, x2, p=2.0, compute_mode="use_mm_for_euclid_dist_if_necessary"):
++    if x1.device.type == "npu" and p == 2:
++        return torch.linalg.vector_norm(x1.unsqueeze(-2) - x2.unsqueeze(-3), dim=-1)
++    return _cdist(x1, x2, p=p, compute_mode=compute_mode)
++
++
++def svd(x, *args, **kwargs):
++    if x.device.type == "npu" and x.shape[-2:] == (3, 3):
++        result = _svd(x.cpu(), *args, **kwargs)
++        return type(result)([v.to(x.device) for v in result])
++    return _svd(x, *args, **kwargs)
++
++
++def unfold(x, dimension, size, step):
++    if x.device.type != "npu" or not x.requires_grad or not -x.ndim <= dimension < x.ndim:
++        return _unfold(x, dimension, size, step)
++    dim = dimension % x.ndim
++    if not 0 < size <= x.size(dim) or step <= 0:
++        return _unfold(x, dimension, size, step)
++    windows = [x.narrow(dim, start, size).movedim(dim, -1)
++               for start in range(0, x.size(dim) - size + 1, step)]
++    return torch.stack(windows, dim=dim)
++
++
++torch.cdist = cdist
++torch.linalg.svd = svd
++torch.Tensor.unfold = unfold
+diff --git a/protenix/utils/cropping.py b/protenix/utils/cropping.py
+index b24889a99b6600b306e9330bee7f001d2d5f6f89..a988a2757ff9686687c3e9fa350af99f79d05a06 100644
+--- a/protenix/utils/cropping.py
++++ b/protenix/utils/cropping.py
+@@ -49,23 +49,15 @@ def identify_mol_type(
+     assert (
+         ref_space_uid.shape == atom_sums.shape
+     ), "ref_space_uid and atom_sums must have the same shape."
+-    # Initialize masks
+-    is_metal = torch.zeros_like(ref_space_uid, dtype=torch.bool)
+-    first_indices = torch.zeros_like(ref_space_uid, dtype=torch.long)
+-    last_indices = torch.zeros_like(ref_space_uid, dtype=torch.long)
+-
+-    # Count occurrences of each ref_space_uid
+-    unique_ids, counts = torch.unique(ref_space_uid, return_counts=True)
+-    for unique_id, count in zip(unique_ids, counts):
+-        mask = ref_space_uid == unique_id
+-        first_index = mask.nonzero(as_tuple=False)[0].item()
+-        last_index = mask.nonzero(as_tuple=False)[-1].item()
+-        first_indices[mask] = first_index
+-        last_indices[mask] = last_index
+-        atom_sum = atom_sums[mask]
+-
+-        if count == 1 and chain_lengths[chain_id[mask].long()] == 1:
+-            is_metal[mask] = atom_sum == 1
++    # Group indices once instead of rescanning the full token array for each id.
++    ids, inverse, counts = torch.unique(ref_space_uid, return_inverse=True, return_counts=True)
++    pos = torch.arange(ref_space_uid.numel(), device=ref_space_uid.device)
++    left = torch.full_like(ids, ref_space_uid.numel(), dtype=torch.long)
++    right = torch.full_like(ids, -1, dtype=torch.long)
++    left.scatter_reduce_(0, inverse, pos, reduce="amin")
++    right.scatter_reduce_(0, inverse, pos, reduce="amax")
++    first_indices, last_indices = left[inverse], right[inverse]
++    is_metal = (counts[inverse] == 1) & (chain_lengths[chain_id.long()] == 1) & (atom_sums == 1)
+
+     return (
+         is_metal,
+diff --git a/protenix/utils/flaggems.py b/protenix/utils/flaggems.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ae6e8a5a836b50ccfda9a149ac9fa17414937cc
+--- /dev/null
++++ b/protenix/utils/flaggems.py
+@@ -0,0 +1,92 @@
++"""Optional process-wide FlagGems dispatch for the train and inference runners."""
++import importlib.util
++import logging
++import os
++import sys
++from functools import lru_cache
++from pathlib import Path
++
++
++@lru_cache(maxsize=1)
++def ascend_pair_masks_kernel():
++    """Load only the model kernel from the checkout when using the 5.0 runtime."""
++    import flag_gems
++
++    default = Path(__file__).resolve().parents[2] / "FlagGems-protenix" / "FlagGems-protenix"
++    checkout = Path(os.environ.get("PROTENIX_FLAGGEMS_ROOT", default))
++    src = checkout / "src/flag_gems/runtime/backend/_ascend/fused/protenix_pair_masks.py"
++    if Path(flag_gems.__file__).resolve().parent == (checkout / "src/flag_gems").resolve():
++        from flag_gems.runtime.backend._ascend.fused.protenix_pair_masks import protenix_pair_masks
++
++        return protenix_pair_masks
++    if not src.is_file():
++        raise FileNotFoundError(f"Missing Ascend kernel {src}. Set PROTENIX_FLAGGEMS_ROOT to the checkout.")
++    name = "flag_gems.protenix_pair_masks"
++    spec = importlib.util.spec_from_file_location(name, src)
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    try:
++        spec.loader.exec_module(module)
++    except Exception:
++        sys.modules.pop(name, None)
++        raise
++    logging.getLogger(__name__).info("Ascend pair masks: %s (runtime: %s)", src, flag_gems.__file__)
++    return module.protenix_pair_masks
++
++
++@lru_cache(maxsize=1)
++def configure_flaggems():
++    """Select off, torch_npu, all, or specific FlagGems operators once per worker."""
++    selection = os.environ.get("PROTENIX_FLAGGEMS", "off").strip()
++    if selection in ("", "off"):
++        return
++    source = os.environ.get("PROTENIX_FLAGGEMS_STACK") == "source"
++    if source:
++        # transfer_to_npu aliases torch.cuda, confusing Triton's CUDA autodetection.
++        from triton.backends import backends
++        from triton.runtime import driver
++
++        driver.set_active(backends["ascend"].driver())
++    import flag_gems
++
++    if source:
++        root = Path(os.environ["PROTENIX_FLAGGEMS_ROOT"]).resolve() / "src/flag_gems"
++        if Path(flag_gems.__file__).resolve().parent != root:
++            raise RuntimeError(f"Expected FlagGems source at {root}, got {flag_gems.__file__}")
++    if selection in ("torch_npu", "aclnn"):
++        path = os.environ.get("PROTENIX_FLAGGEMS_LOG")
++        if selection == "aclnn":
++            flag_gems.enable_torch_npu(record=bool(path), path=path, implementation="aclnn")
++        else:
++            flag_gems.enable_torch_npu(record=bool(path), path=path)
++        return
++    if source:
++        import inspect
++
++        for name in ("mm", "bmm", "mean", "sigmoid"):
++            implementation = Path(inspect.getfile(getattr(flag_gems, name))).resolve()
++            expected = root / "runtime/backend/_ascend/ops" / (name + ".py")
++            # Archived trees before the Ascend backend split used the generic entry.
++            if name == "sigmoid" and not expected.is_file():
++                expected = root / "ops/sigmoid.py"
++            if implementation != expected:
++                raise RuntimeError(f"Unexpected {name} implementation: {implementation}")
++            logging.getLogger(__name__).info("FlagGems %s source: %s", name, implementation)
++
++    path = os.environ.get("PROTENIX_FLAGGEMS_LOG")
++    options = {"record": True, "once": False, "path": path} if path else {}
++    if selection == "all":
++        flag_gems.enable(**options)
++    else:
++        operators = [name.strip() for name in selection.split(",")]
++        if not all(operators):
++            raise ValueError("PROTENIX_FLAGGEMS expects a comma-separated list of operator names")
++        flag_gems.only_enable(include=operators, **options)
++    if source and path:
++        # The checkout imports vendor ops as _ascend.ops.*, outside the
++        # flag_gems logger hierarchy. Send those records to the same audit log.
++        alias = logging.getLogger("_ascend.ops")
++        for handler in logging.getLogger("flag_gems").handlers:
++            alias.addHandler(handler)
++        alias.setLevel(logging.DEBUG)
++    logging.getLogger(__name__).info("FlagGems operator selection: %s", selection)
+diff --git a/protenix/utils/npu_adam.py b/protenix/utils/npu_adam.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e258d1a31fccc7b5d920d5bfbd7998ab7ef77c06
+--- /dev/null
++++ b/protenix/utils/npu_adam.py
+@@ -0,0 +1,64 @@
++"""Batched Adam for Protenix's dense FP32 parameters on Ascend."""
++from collections import defaultdict
++
++import torch
++
++
++class NpuAdam(torch.optim.Adam):
++    def step(self, closure=None):
++        if closure is not None or not all(self._supported(g) for g in self.param_groups):
++            return super().step(closure)
++        with torch.no_grad():
++            for group in self.param_groups:
++                self._batched_step(group)
++
++    @staticmethod
++    def _supported(group):
++        flags = ("amsgrad", "capturable", "differentiable", "fused", "maximize", "decoupled_weight_decay")
++        if group["foreach"] is False or any(group.get(k) for k in flags):
++            return False
++        if any(torch.is_tensor(x) for x in (group["lr"], *group["betas"])):
++            return False
++        if not group["params"]:
++            return True
++        device = group["params"][0].device
++        return device.type == "npu" and all(
++            p.device == device and p.dtype == torch.float32 and
++            (p.grad is None or p.grad.layout == torch.strided) for p in group["params"]
++        )
++
++    def _batched_step(self, group):
++        params, grads, first, second, steps = [], [], [], [], []
++        # Let PyTorch own lazy state initialization and the checkpoint layout.
++        self._init_group(group, params, grads, first, second, [], steps)
++        if not params:
++            return
++        beta1, beta2 = group["betas"]
++        if group["weight_decay"]:
++            grads = torch._foreach_add(grads, params, alpha=group["weight_decay"])
++        torch._foreach_lerp_(first, grads, 1 - beta1)
++        torch._foreach_mul_(second, beta2)
++        torch._foreach_addcmul_(second, grads, grads, value=1 - beta2)
++        # CPU step tensors share a single increment operand (as in PyTorch Adam).
++        torch._foreach_add_(steps, torch.tensor(1., device="cpu"), alpha=1.)
++
++        counts = torch.stack(steps).tolist()
++        if counts.count(counts[0]) == len(counts):
++            self._apply_update(params, first, second, group, counts[0])
++            return
++        # Missing gradients can put parameters in the same group on different clocks.
++        batches = defaultdict(list)
++        for i, step in enumerate(counts):
++            batches[step].append(i)
++        for step, indices in batches.items():
++            self._apply_update([params[i] for i in indices], [first[i] for i in indices],
++                               [second[i] for i in indices], group, step)
++
++    @staticmethod
++    def _apply_update(params, first, second, group, step):
++        beta1, beta2 = group["betas"]
++        denom = torch._foreach_sqrt(second)
++        torch._foreach_div_(denom, (1 - beta2 ** step) ** 0.5)
++        torch._foreach_add_(denom, group["eps"])
++        scale = -group["lr"] / (1 - beta1 ** step)
++        torch._foreach_addcdiv_(params, first, denom, value=scale)
+diff --git a/protenix/utils/permutation/atom_permutation.py b/protenix/utils/permutation/atom_permutation.py
+index d5c6fa9ba637dbbe665d7915aff50f618d3fbba3..c436f1bc52db23e6350e153ec333f99c861408e7 100644
+--- a/protenix/utils/permutation/atom_permutation.py
++++ b/protenix/utils/permutation/atom_permutation.py
+@@ -132,6 +132,58 @@ def collect_residues_with_symmetric_atoms(
+
+     """
+
++    if coord_mask.device.type == "npu":
++        # Permutation lists are host metadata. Checking each residue on the
++        # device synchronizes every scalar read. Keep the coordinates on NPU.
++        positions, coords, _, perms, count = _collect_residue_metadata(
++            coord, coord_mask.cpu(), ref_space_uid.cpu(), atom_perm_list, run_checker
++        )
++        if not perms:
++            return positions, coords, [], [], count
++        packed = torch.cat([p.reshape(-1) for p in perms]).to(coord_mask.device)
++        indices = [
++            piece.view(p.shape)
++            for piece, p in zip(packed.split([p.numel() for p in perms]), perms)
++        ]
++        masks = [coord_mask[start:end].bool() for start, end in positions]
++        return positions, coords, masks, indices, count
++    return _collect_residue_metadata(
++        coord, coord_mask, ref_space_uid, atom_perm_list, run_checker
++    )
++
++
++def _host_residue_metadata(coord, coord_mask, ref_space_uid, atom_perm_list, run_checker):
++    """Resolve integer permutation metadata without a tensor dispatch per residue."""
++    ids = ref_space_uid.tolist()
++    resolved = coord_mask.bool().tolist()
++    if (not ids or len(ids) != len(resolved) or len(ids) != len(atom_perm_list)
++            or any(not isinstance(row, list) or not row or not all(isinstance(v, int) for v in row)
++                   for row in atom_perm_list)):
++        return _collect_residue_metadata(coord, coord_mask, ref_space_uid, atom_perm_list, run_checker)
++    starts = [0] + [i for i in range(1, len(ids)) if ids[i] != ids[i - 1]]
++    assert len(starts) == len(set(ids))
++    positions, coords, perms = [], [], []
++    for start, end in zip(starts, starts[1:] + [len(ids)]):
++        mask = resolved[start:end]
++        if sum(mask) < 3:
++            continue
++        rows = atom_perm_list[start:end]
++        if any(len(row) != len(rows[0]) for row in rows):
++            raise ValueError("Inconsistent permutation lengths within a residue")
++        # torch.unique(dim=-1) returns lexicographically sorted columns.
++        columns = sorted(set(zip(*rows)))
++        assert min(map(min, columns)) == 0
++        assert max(map(max, columns)) == end - start - 1
++        choices = [p for p in columns if any(ok and j != i for i, (ok, j) in enumerate(zip(mask, p)))]
++        if choices:
++            positions.append((start, end))
++            coords.append(coord[start:end, :])
++            perms.append(torch.tensor([tuple(range(end - start)), *choices], dtype=torch.long, device="cpu"))
++    # The NPU caller creates masks from the original tensor views.
++    return positions, coords, [], perms, len(starts)
++
++
++def _collect_residue_metadata(coord, coord_mask, ref_space_uid, atom_perm_list, run_checker):
+     device = coord_mask.device
+
+     # Find start & end positions of each residue
+@@ -269,6 +321,61 @@ def collect_permuted_coords(
+     return perm_coord, perm_coord_mask
+
+
++def _packed_residue_assignments(
++    pred, target, mask, positions, perms, groups, permutation, eps
++):
++    """Batch the same padded RMSD comparisons and scatter the selected indices once."""
++    device = pred.device
++    n_atom = target.size(0)
++    # The last, masked atom is the zero used in the original per-residue pads.
++    pred = torch.cat((pred, pred.new_zeros((*pred.shape[:-2], 1, 3))), dim=-2)
++    target = torch.cat((target, target.new_zeros(1, 3)))
++    mask = torch.cat((mask.bool(), mask.new_zeros(1, dtype=torch.bool)))
++    changed = []
++    for members in groups.values():
++        width = max(perms[i].size(1) for i in members)
++        # Keep each original group's RMSD reduction width, including padding.
++        # Equal numbers of candidates can share one argmin without sentinels.
++        by_count = {}
++        for i in members:
++            by_count.setdefault(perms[i].size(0), []).append(i)
++        for count, indices in by_count.items():
++            src, dst, valid = [], [], []
++            for i in indices:
++                start, end = positions[i]
++                pad = [n_atom] * (width - (end - start))
++                dst.append(list(range(start, end)) + pad)
++                valid.extend(range((len(dst) - 1) * width, len(dst) * width - len(pad)))
++                for row in perms[i].tolist():
++                    src.append([int(j) + start for j in row] + pad)
++
++            def table(rows):
++                return torch.tensor(rows, dtype=torch.long, device="cpu").to(device)
++
++            origin, candidates = table(dst), table(src)
++            permuted = target[candidates]
++            resolved = mask[candidates]
++            batch = pred.shape[:-2]
++            predicted = pred[..., origin, :].unsqueeze(-3).expand(
++                *batch, len(indices), count, width, 3
++            ).reshape(*batch, len(src), width, 3)
++            with torch.amp.autocast("cuda", enabled=False):
++                errors = rmsd(
++                    pred_pose=predicted.float(),
++                    true_pose=permuted.expand(*batch, *permuted.shape).float(),
++                    mask=resolved.expand(*batch, *resolved.shape),
++                    eps=eps,
++                    reduce=False,
++                )
++            best = errors.reshape(*batch, len(indices), count).min(-1).indices
++            offsets = torch.arange(len(indices), device=device) * count
++            flat = table(valid)
++            selected = candidates[best + offsets].flatten(-2)
++            permutation[..., origin.flatten()[flat]] = selected[..., flat]
++            changed.append(best > 0)
++    return torch.cat(changed, dim=-1).float()
++
++
+ class AtomPermutation(object):
+     """Class for assigning the optimal permutations of true coordinates/pred coordinates and coordinate masks.
+
+@@ -572,20 +679,30 @@ class AtomPermutation(object):
+             batch_shape, N_atom=N_atom, device=device
+         )
+
+-        # Collect residues that require permutations
+-        (
+-            per_residue_position_list,
+-            per_residue_coord_list,
+-            per_residue_coord_mask_list,
+-            per_residue_perm_list,
+-            N_res,
+-        ) = collect_residues_with_symmetric_atoms(
+-            coord=true_coord,
+-            coord_mask=true_coord_mask,
+-            ref_space_uid=ref_space_uid,
+-            atom_perm_list=atom_perm_list,
+-            run_checker=run_checker,
++        packed = (
++            device.type == "npu" and not run_checker and not self.run_checker
++            and isinstance(atom_perm_list, list) and true_coord_mask.ndim == ref_space_uid.ndim == 1
+         )
++        if packed:
++            (per_residue_position_list, per_residue_coord_list, _,
++             per_residue_perm_list, N_res) = _host_residue_metadata(
++                 true_coord, true_coord_mask.cpu(), ref_space_uid.cpu(), atom_perm_list, False
++             )
++        else:
++            # Collect residues that require permutations
++            (
++                per_residue_position_list,
++                per_residue_coord_list,
++                per_residue_coord_mask_list,
++                per_residue_perm_list,
++                N_res,
++            ) = collect_residues_with_symmetric_atoms(
++                coord=true_coord,
++                coord_mask=true_coord_mask,
++                ref_space_uid=ref_space_uid,
++                atom_perm_list=atom_perm_list,
++                run_checker=run_checker,
++            )
+         log_dict["N_res"] = N_res
+         log_dict["N_res_with_symmetry"] = len(per_residue_coord_list)
+         log_dict["N_res_permuted"] = 0.0
+@@ -597,15 +714,13 @@ class AtomPermutation(object):
+             return (permutation, log_dict)
+
+         # no_permute_atom_mask: 1 represent this atom can not be permuted
+-        no_permute_atom_mask = torch.ones_like(true_coord_mask)
+-        for (start, end), per_residue_perm in zip(
+-            per_residue_position_list, per_residue_perm_list
+-        ):
+-            no_permute_atom_mask[start:end] = 1 - (
+-                (per_residue_perm != per_residue_perm[0]).sum(dim=0) > 0
+-            ).to(torch.int32)
++        if self.global_align_wo_symmetric_atom:
++            mask_device = "cpu" if packed else device
++            no_permute_atom_mask = torch.ones_like(true_coord_mask, device=mask_device)
++            for (start, end), perm in zip(per_residue_position_list, per_residue_perm_list):
++                no_permute_atom_mask[start:end] = 1 - (perm != perm[0]).any(0).int()
++            no_permute_atom_mask = no_permute_atom_mask.to(device)
+
+-        # Perform a global alignment of predictions to true coordinates
+         if alignment_mask is None:
+             alignment_mask = true_coord_mask
+         else:
+@@ -650,6 +765,17 @@ class AtomPermutation(object):
+             per_residue_perm_list
+         )
+
++        if packed:
++            changed = _packed_residue_assignments(
++                transformed_pred_coord, true_coord, true_coord_mask,
++                per_residue_position_list, per_residue_perm_list, grouped_indices,
++                permutation, self.eps,
++            )
++            counts = changed.sum(dim=-1)
++            log_dict["N_res_permuted"] = counts.mean().item()
++            log_dict["has_res_permuted"] = (counts > 0).float().mean().item()
++            return permutation, log_dict
++
+         residue_position_list = []
+         residue_best_permutation_list = []
+         residue_is_permuted_list = []
+diff --git a/protenix/utils/scatter_utils.py b/protenix/utils/scatter_utils.py
+index 71d569229cb4aa4427e9bf710ab2ae5a81af5ee6..f7ee1f0332f2e17c4460c8f9e3df05696928a372 100644
+--- a/protenix/utils/scatter_utils.py
++++ b/protenix/utils/scatter_utils.py
+@@ -91,7 +91,10 @@ def scatter_mean(
+
+     ones = torch.ones(index.size(), dtype=src.dtype, device=src.device)
+     count = scatter_sum(ones, index, index_dim, None, dim_size)
+-    count[count < 1] = 1
++    if count.device.type == 'npu' and count.is_floating_point():
++        count.clamp_min_(1)
++    else:
++        count[count < 1] = 1
+     count = broadcast(count, out, dim)
+     if out.is_floating_point():
+         out.true_divide_(count)
+diff --git a/protenix/utils/training.py b/protenix/utils/training.py
+index 5b1ec6ce9ea7dd52e8f44a4a6f8171d51dbba581..9e029f452a49855b1be3b3ceca43737e6528be56 100644
+--- a/protenix/utils/training.py
++++ b/protenix/utils/training.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+
+ import inspect
++import os
+
+ import torch
+ import torch.distributed as dist
+@@ -102,7 +103,11 @@ def get_optimizer(
+             if configs.lr > 0.0:
+                 param_groups.append({"params": other_params, "lr": configs.lr})
+
+-        optimizer = torch.optim.Adam(
++        adam = torch.optim.Adam
++        if os.environ.get("PROTENIX_COMMON_EAGER") != "1" and next(model.parameters()).device.type == "npu":
++            from protenix.utils.npu_adam import NpuAdam
++            adam = NpuAdam
++        optimizer = adam(
+             param_groups,
+             lr=configs.adam.lr,
+             weight_decay=configs.adam.weight_decay,
+@@ -115,6 +120,45 @@ def get_optimizer(
+     return optimizer
+
+
++@torch.no_grad()
++def clip_npu_grad_norm_(parameters, max_norm: float) -> torch.Tensor:
++    """Global L2 clipping for dense FP32 NPU gradients, updating their storage in place."""
++    params = [p for p in parameters if p.grad is not None]
++    grads = [p.grad for p in params]
++    if not grads or not all(
++        g.device.type == "npu" and g.device == grads[0].device
++        and g.dtype == torch.float32 and g.layout == torch.strided
++        for g in grads
++    ):
++        return torch.nn.utils.clip_grad_norm_(params, max_norm)
++
++    # Limit packing to 4 MiB and 32 tensors per bucket. Reduce large gradients
++    # directly so the temporary never grows to the size of the whole model.
++    norms = []
++    bucket = []
++    elements = 0
++    max_elements = 1 << 20
++
++    def reduce_bucket():
++        values = bucket[0] if len(bucket) == 1 else torch.cat([g.reshape(-1) for g in bucket])
++        norms.append(torch.linalg.vector_norm(values, 2))
++        bucket.clear()
++
++    for grad in grads:
++        size = grad.numel()
++        if bucket and (elements + size > max_elements or len(bucket) == 32):
++            reduce_bucket()
++            elements = 0
++        bucket.append(grad)
++        elements += size
++    reduce_bucket()
++    total_norm = torch.linalg.vector_norm(torch.stack(norms), 2)
++    # torch_npu 2.8 registers grouped Scalar multiply but not grouped Tensor multiply.
++    scale = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1).item()
++    torch._foreach_mul_(grads, scale)
++    return total_norm
++
++
+ def is_loss_nan_check(loss: torch.Tensor) -> bool:
+     """check the validness of the current loss
+
+diff --git a/runner/flagos.py b/runner/flagos.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1662ffbcb44971c5eba809d995ee8e97d3213a7
+--- /dev/null
++++ b/runner/flagos.py
+@@ -0,0 +1,61 @@
++"""Single-device Ascend entry point: python -m runner.flagos {train,infer} ..."""
++import argparse
++import os
++import sys
++
++
++def configure_common_eager():
++    os.environ.update(
++        PROTENIX_COMMON_EAGER="1", TORCH_COMPILE_DISABLE="1", LAYERNORM_TYPE="torch",
++        PROTENIX_NPU_CACHE_PAIR_BIAS="0", PROTENIX_TRIANGLE_GATE_LAYOUT="0",
++        PROTENIX_FLAGGEMS_PAIR_MASKS="0", PROTENIX_ASCEND_FUSED_GATES="0",
++        PROTENIX_ASCEND_DENOISE_GRAPH="0", PROTENIX_CUDA_GRAPH="0",
++        PROTENIX_CUDA_FIXED_CACHE="0",
++    )
++
++
++def initialize(mode=None):
++    common_eager = os.environ.get("PROTENIX_COMMON_EAGER") == "1"
++    if common_eager:
++        configure_common_eager()
++    os.environ.setdefault("PROTENIX_FLAGGEMS_PAIR_MASKS", "1")
++    os.environ.setdefault("LAYERNORM_TYPE", "torch")
++    os.environ.setdefault("TRIANGLE_ATTENTION", "torch")
++    os.environ.setdefault("TRIANGLE_MULTIPLICATIVE", "torch")
++    from torch_npu.contrib import transfer_to_npu  # noqa: F401
++    import torch
++
++    if not torch.npu.is_available():
++        raise RuntimeError("The FlagOS runner requires a visible Ascend NPU")
++    if "PROTENIX_FLAGGEMS" not in os.environ:
++        operators = "mm,bmm,mean,softmax,sigmoid,tanh"
++        if common_eager and mode == "train" and os.getenv("PROTENIX_FLAGGEMS_STACK") == "source":
++            # AF3Trainer enables the backend after device and model initialization.
++            # Other chips do not have the 910C selective training routes.
++            if torch.npu.get_device_name(torch.npu.current_device()) == "Ascend910_9382":
++                operators = "all"
++            else:
++                operators = "mm,bmm,mean,sigmoid,unfold_backward"
++        os.environ["PROTENIX_FLAGGEMS"] = operators
++    if not common_eager:
++        from protenix.utils import ascend_compat  # noqa: F401
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("mode", choices=("train", "infer"))
++    mode = parser.parse_args(sys.argv[1:2]).mode
++    del sys.argv[1]
++    initialize(mode)
++    for key in ("triangle_attention", "triangle_multiplicative"):
++        if "--" + key not in sys.argv[1:]:
++            sys.argv.extend(["--" + key, os.environ[key.upper()]])
++    if mode == "train":
++        from runner.train import main as run
++    else:
++        from runner.inference import run
++    run()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/runner/inference.py b/runner/inference.py
+index b34b9256ec5b6605a5bbcf2f02ddeaae54b81156..b196b108e26681eb53f6acdf22e7492cad343d4d 100644
+--- a/runner/inference.py
++++ b/runner/inference.py
+@@ -33,6 +33,7 @@ from protenix.config.config import parse_configs, parse_sys_args
+ from protenix.data.inference.infer_dataloader import get_inference_dataloader
+ from protenix.model.protenix import Protenix
+ from protenix.utils.distributed import DIST_WRAPPER
++from protenix.utils.flaggems import configure_flaggems
+ from protenix.utils.seed import seed_everything
+ from protenix.utils.torch_utils import to_device
+ from protenix.web_service.dependency_url import URL
+@@ -76,6 +77,7 @@ class InferenceRunner(object):
+         self.init_basics()
+         self.init_model()
+         self.load_checkpoint()
++        configure_flaggems()
+         self.init_dumper(
+             need_atom_confidence=configs.need_atom_confidence,
+             sorted_by_ranking_score=configs.sorted_by_ranking_score,
+@@ -200,7 +202,11 @@ class InferenceRunner(object):
+         )
+
+     # Adapted from runner.train.AF3Trainer.evaluate
+-    @torch.no_grad()
++    @(
++        torch.inference_mode()
++        if os.getenv("PROTENIX_EAGER_INFERENCE_MODE") == "1"
++        else torch.no_grad()
++    )
+     def predict(self, data: Mapping[str, Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+         """
+         Run model prediction on the provided data.
+@@ -561,6 +567,8 @@ def update_gpu_compatible_configs(configs: Any) -> Any:
+         if not torch.cuda.is_available():
+             return False
+         capability = torch.cuda.get_device_capability()
++        if capability is None:
++            return False
+         major, minor = capability
+         cc = major + minor / 10.0
+         return 7.0 <= cc < 8.0
+diff --git a/runner/train.py b/runner/train.py
+index 9f53e5b37f0630b8c636e18802294c256086be6f..8cd5da9508a7060abb18095337af6a0fe0978bd2 100644
+--- a/runner/train.py
++++ b/runner/train.py
+@@ -34,12 +34,13 @@ from protenix.metrics.lddt_metrics import LDDTMetrics
+ from protenix.model.loss import ProtenixLoss
+ from protenix.model.protenix import Protenix
+ from protenix.utils.distributed import DIST_WRAPPER
++from protenix.utils.flaggems import configure_flaggems
+ from protenix.utils.lr_scheduler import FinetuneLRScheduler, get_lr_scheduler
+ from protenix.utils.metrics import SimpleMetricAggregator
+ from protenix.utils.permutation.permutation import SymmetricPermutation
+ from protenix.utils.seed import seed_everything
+ from protenix.utils.torch_utils import autocasting_disable_decorator, to_device
+-from protenix.utils.training import get_optimizer, is_loss_nan_check
++from protenix.utils.training import clip_npu_grad_norm_, get_optimizer, is_loss_nan_check
+ from torch.nn.parallel import DistributedDataParallel as DDP
+ from tqdm import tqdm
+
+@@ -68,6 +69,7 @@ class AF3Trainer(object):
+         self.init_loss()
+         self.init_data()
+         self.try_load_checkpoint()
++        configure_flaggems()
+
+     def init_basics(self) -> None:
+         """
+@@ -569,9 +571,11 @@ class AF3Trainer(object):
+         Apply gradient clipping to model parameters.
+         """
+         if self.configs.grad_clip_norm != 0.0:
+-            torch.nn.utils.clip_grad_norm_(
+-                self.model.parameters(), self.configs.grad_clip_norm
+-            )
++            # The compatibility layer can expose "cuda" on the trainer while its tensors live on NPU.
++            clip = torch.nn.utils.clip_grad_norm_
++            if os.environ.get("PROTENIX_COMMON_EAGER") != "1" and next(self.model.parameters()).device.type == "npu":
++                clip = clip_npu_grad_norm_
++            clip(self.model.parameters(), self.configs.grad_clip_norm)
+
+     def train_step(self, batch: Dict[str, Any]) -> None:
+         """
+@@ -625,7 +629,11 @@ class AF3Trainer(object):
+             if "loss" not in key:
+                 continue
+             self.train_metric_wrapper.add(key, value, namespace="train")
+-        torch.cuda.empty_cache()
++        # Retain reusable blocks across steps while there is NPU headroom.
++        if loss.device.type != "npu" or torch.npu.memory_reserved(loss.device) > (
++            0.8 * torch.npu.get_device_properties(loss.device).total_memory
++        ):
++            torch.cuda.empty_cache()
+
+     def progress_bar(self, desc: str = "") -> None:
+         """
+@@ -636,7 +644,8 @@ class AF3Trainer(object):
+         """
+         if DIST_WRAPPER.rank != 0:
+             return
+-        eval_steps = self.configs.eval_interval * self.iters_to_accumulate
++        interval = self.configs.eval_interval or self.configs.max_steps
++        eval_steps = interval * self.iters_to_accumulate
+         if self.global_step % eval_steps == 0 or (not hasattr(self, "_ipbar")):
+             # Start a new progress bar
+             self._pbar = tqdm(
+diff --git a/scripts/build_alignment_rows.py b/scripts/build_alignment_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b169d37f267519aef0eafe3f877e4a1d6ff5178
+--- /dev/null
++++ b/scripts/build_alignment_rows.py
+@@ -0,0 +1,28 @@
++"""Build the optional single-pass CPU alignment encoder."""
++import os
++import subprocess
++import sysconfig
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++from torch.utils.cpp_extension import include_paths
++
++
++def main():
++    root = Path(__file__).resolve().parents[1] / "protenix/data/msa"
++    with TemporaryDirectory(dir=root) as temp:
++        out = Path(temp) / ("_alignment_rows" + sysconfig.get_config_var("EXT_SUFFIX"))
++        subprocess.run(
++            [
++                os.environ.get("CXX", "g++"), "-O3", "-shared", "-fPIC", "-std=c++17",
++                "-fvisibility=hidden", f"-I{sysconfig.get_path('include')}",
++                *[f"-I{p}" for p in include_paths()],
++                str(root / "alignment_rows.cpp"), "-o", str(out),
++            ],
++            check=True,
++        )
++        out.replace(root / out.name)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/build_eager_token.py b/scripts/build_eager_token.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aa6b176fddea78a2411a5ad9d84aae127704dc6
+--- /dev/null
++++ b/scripts/build_eager_token.py
+@@ -0,0 +1,41 @@
++"""Build the optional eager token frontend against the current PyTorch ABI."""
++
++import os
++import subprocess
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import torch
++from torch.utils.cpp_extension import include_paths, library_paths
++
++
++def main():
++    modules = Path(__file__).resolve().parents[1] / "protenix/model/modules"
++    with TemporaryDirectory(dir=modules) as tmp:
++        out = Path(tmp) / "libeager_token.so"
++        subprocess.run(
++            [
++                os.getenv("CXX", "g++"),
++                "-O3",
++                "-std=c++17",
++                "-shared",
++                "-fPIC",
++                "-D_GLIBCXX_USE_CXX11_ABI=" + str(int(torch.compiled_with_cxx11_abi())),
++                *[f"-I{path}" for path in include_paths()],
++                str(modules / "eager_token.cpp"),
++                *[f"-L{path}" for path in library_paths()],
++                "-ltorch_cpu",
++                "-ltorch",
++                "-lc10",
++                "-o",
++                str(out),
++            ],
++            check=True,
++        )
++        torch.ops.load_library(str(out))
++        print(torch.ops.protenix_eager.token_block.default)
++        out.replace(modules / out.name)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/check_alignment_rows.py b/scripts/check_alignment_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..305d8fca518ec64b428e1648aad0e194c4d7cd38
+--- /dev/null
++++ b/scripts/check_alignment_rows.py
+@@ -0,0 +1,37 @@
++"""Verify CPU conversion against the existing implementation, including ragged rows."""
++import random
++import time
++from unittest.mock import patch
++
++import numpy as np
++from protenix.data.msa import msa_utils as utils
++
++
++def main():
++    assert utils._encode_rows is not None
++    rng = random.Random(871)
++    for kind in (utils.PROTEIN_CHAIN, utils.DNA_CHAIN, utils.RNA_CHAIN):
++        for n, width in ((0, 0), (1, 0), (37, 23), (503, 117), (4096, 370)):
++            rows = ["A" * width] if n else []
++            rows.extend(
++                "".join(rng.choices("AUACGT-a.cgtzxY*?", k=rng.randrange(width * 3 + 1)))
++                for _ in range(n - 1)
++            )
++            def run():
++                return utils.MSACore.sequences_to_array(rows, kind)
++            with patch.object(utils, "_encode_rows", None):
++                start = time.perf_counter()
++                expected = run()
++                ref = time.perf_counter() - start
++            start = time.perf_counter()
++            actual = run()
++            elapsed = time.perf_counter() - start
++            for x, y in zip(actual, expected, strict=True):
++                assert x.dtype == y.dtype == np.int32 and x.shape == y.shape
++                np.testing.assert_array_equal(x, y)
++            print("exact", kind, n, width, "seconds", ref, elapsed)
++    print("PASS")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/check_eager_token.py b/scripts/check_eager_token.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..999a998cbfbb2de8dd4ac401249c42efd88db371
+--- /dev/null
++++ b/scripts/check_eager_token.py
+@@ -0,0 +1,95 @@
++"""Check the eager C++ block against the original Python composition on an isolated NPU."""
++
++import os
++import statistics
++import time
++
++import torch
++import torch_npu  # noqa: F401
++from torch_npu.contrib import transfer_to_npu  # noqa: F401
++from triton.backends.ascend.driver import NPUDriver
++from triton.runtime import driver
++
++
++def compare(rows, samples, hidden, heads):
++    from protenix.model.modules.eager_token import token_forward
++    from protenix.model.modules.transformer import DiffusionTransformerBlock
++
++    features = hidden // 2
++    pair = 128
++    block = DiffusionTransformerBlock(hidden, features, pair, heads).eval().to("npu")
++    with torch.no_grad():
++        for parameter in block.parameters():
++            if parameter.ndim == 2:
++                parameter.normal_(std=parameter.size(1) ** -0.5)
++            else:
++                parameter.uniform_(-0.5, 1.5)
++    a = torch.randn(samples, rows, hidden, device="npu")
++    s = torch.randn(samples, rows, features, device="npu")
++    z = torch.randn(1, rows, rows, pair, device="npu")
++    assert token_forward(block, a, s, z, True) is None
++
++    def reference(inplace):
++        y = block.attention_pair_bias(a=a, s=s, z=z, inplace_safe=inplace)
++        if inplace:
++            y += a
++        else:
++            y = y + a
++        return block.conditioned_transition_block(a=y, s=s) + y
++
++    def eager(inplace):
++        return block(a, s, z, inplace_safe=inplace)[0]
++
++    with torch.inference_mode():
++        original = a.clone()
++        for inplace in (True, False):
++            # Mutate the same tensor in place to detect any unintended bias cache.
++            z.normal_()
++            ref = reference(inplace)
++            result = token_forward(block, a, s, z, inplace)
++            assert result is not None
++            torch.testing.assert_close(result, ref, atol=0, rtol=0)
++            torch.testing.assert_close(eager(inplace), ref, atol=0, rtol=0)
++            torch.testing.assert_close(a, original, atol=0, rtol=0)
++        calls = []
++        with block.attention_pair_bias.layernorm_a.register_forward_hook(
++            lambda *args: calls.append(1)
++        ):
++            assert token_forward(block, a, s, z, False) is None
++            eager(False)
++            assert calls == [1]
++        block.train()
++        assert token_forward(block, a, s, z, False) is None
++        block.eval()
++        times = [[], []]
++        stream = torch.npu.current_stream()
++        for step in range(8):
++            for i in (step % 2, 1 - step % 2):
++                fn = (reference, eager)[i]
++                stream.synchronize()
++                start = time.perf_counter()
++                for _ in range(16):
++                    fn(True)
++                stream.synchronize()
++                times[i].append(1e6 * (time.perf_counter() - start) / 16)
++        print("exact", rows, samples, hidden, heads, "us", list(map(statistics.median, times)))
++
++
++def main():
++    assert os.environ.get("LAYERNORM_TYPE") == "torch"
++    driver.set_active(NPUDriver())
++    torch.npu.set_device(0)
++    torch.npu.matmul.allow_hf32 = False
++    torch.manual_seed(465)
++    import flag_gems
++    import protenix  # noqa: F401
++
++    flag_gems.enable()
++    with torch.npu.stream(torch.npu.Stream()):
++        for spec in [(73, 3, 768, 16), (111, 4, 768, 16), (167, 2, 384, 8), (267, 3, 768, 16)]:
++            compare(*spec)
++    print("PASS")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_flagos_training.py b/tests/test_flagos_training.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b2668abbf6681ff2fda0f50fac3cc8cf864c68f
+--- /dev/null
++++ b/tests/test_flagos_training.py
+@@ -0,0 +1,88 @@
++"""Check FlagOS selection and worker registration without a physical NPU."""
++
++import os
++import sys
++import unittest
++from contextlib import ExitStack
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from types import ModuleType
++from unittest.mock import Mock, patch
++
++from protenix.utils.flaggems import configure_flaggems
++from runner.flagos import initialize
++
++
++class TestFlagOSTraining(unittest.TestCase):
++    def setUp(self):
++        stack = ExitStack()
++        self.addCleanup(stack.close)
++        root = Path(stack.enter_context(TemporaryDirectory())).resolve()
++        env = {
++            "PROTENIX_COMMON_EAGER": "1",
++            "PROTENIX_FLAGGEMS_STACK": "source",
++            "PROTENIX_FLAGGEMS_ROOT": str(root),
++        }
++        stack.enter_context(patch.dict(os.environ, env, clear=True))
++        self.torch = Mock()
++        self.torch.npu.get_device_name.return_value = "Ascend910_9382"
++        self.gems = Mock()
++        self.gems.__file__ = str(root / "src/flag_gems/__init__.py")
++        backends = ModuleType("triton.backends")
++        backends.backends = {"ascend": Mock()}
++        modules = {
++            "torch": self.torch,
++            "torch_npu.contrib": Mock(),
++            "triton.backends": backends,
++            "triton.runtime": Mock(),
++            "flag_gems": self.gems,
++        }
++        stack.enter_context(patch.dict(sys.modules, modules))
++        ops = root / "src/flag_gems/runtime/backend/_ascend/ops"
++        ops.mkdir(parents=True)
++        (ops / "sigmoid.py").touch()
++        sources = {getattr(self.gems, op): ops / (op + ".py") for op in ("mm", "bmm", "mean", "sigmoid")}
++        stack.enter_context(patch("inspect.getfile", side_effect=sources.__getitem__))
++        configure_flaggems.cache_clear()
++        self.addCleanup(configure_flaggems.cache_clear)
++
++    def test_default_enables_once_after_initialization(self):
++        initialize("train")
++        self.gems.enable.assert_not_called()
++        configure_flaggems()
++        configure_flaggems()
++        self.gems.enable.assert_called_once_with()
++        self.gems.only_enable.assert_not_called()
++        for key in ("PROTENIX_ASCEND_DENOISE_GRAPH", "PROTENIX_CUDA_GRAPH"):
++            self.assertEqual(os.environ[key], "0")
++        self.assertEqual(os.environ["TORCH_COMPILE_DISABLE"], "1")
++
++    def test_explicit_list(self):
++        os.environ["PROTENIX_FLAGGEMS"] = "unfold_backward, mm"
++        initialize("train")
++        configure_flaggems()
++        self.gems.only_enable.assert_called_once_with(include=["unfold_backward", "mm"])
++        self.gems.enable.assert_not_called()
++
++    def test_off_and_native(self):
++        for selection in ("off", "", "torch_npu", "aclnn"):
++            with self.subTest(selection=selection):
++                configure_flaggems.cache_clear()
++                self.gems.reset_mock()
++                os.environ["PROTENIX_FLAGGEMS"] = selection
++                initialize("train")
++                configure_flaggems()
++                self.gems.enable.assert_not_called()
++                self.gems.only_enable.assert_not_called()
++                self.assertEqual(self.gems.enable_torch_npu.called, selection in ("torch_npu", "aclnn"))
++
++    def test_inference_and_other_devices(self):
++        initialize("infer")
++        self.assertEqual(os.environ.pop("PROTENIX_FLAGGEMS"), "mm,bmm,mean,softmax,sigmoid,tanh")
++        self.torch.npu.get_device_name.return_value = "Ascend910B"
++        initialize("train")
++        self.assertEqual(os.environ["PROTENIX_FLAGGEMS"], "mm,bmm,mean,sigmoid,unfold_backward")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_grouped_training.py b/tests/test_grouped_training.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d97cd375dc7b667d209f708fa137c20a4fa967f9
+--- /dev/null
++++ b/tests/test_grouped_training.py
+@@ -0,0 +1,72 @@
++"""CPU reference comparisons for the grouped NPU training paths."""
++
++import unittest
++
++import torch
++
++from protenix.metrics.rmsd import rmsd
++from protenix.utils.cropping import identify_mol_type
++from protenix.utils.permutation.atom_permutation import (
++    _collect_residue_metadata,
++    _host_residue_metadata,
++    _packed_residue_assignments,
++)
++
++
++class TestGroupedTraining(unittest.TestCase):
++    def test_unsorted_groups(self):
++        ids = torch.tensor([8, 3, 1, 8, 7, 4, 3])
++        sums = torch.tensor([1, 2, 2, 3, 1, 1, 1])
++        chain = torch.tensor([0, 0, 0, 0, 1, 0, 0])
++        is_metal, first, last = identify_mol_type(ids, sums, chain, torch.tensor([6, 1]))
++        self.assertEqual(is_metal.tolist(), [False] * 4 + [True, False, False])
++        self.assertEqual(first.tolist(), [0, 1, 2, 0, 4, 5, 1])
++        self.assertEqual(last.tolist(), [3, 6, 2, 3, 4, 5, 6])
++
++    def test_metadata_order_and_unresolved(self):
++        coords = torch.arange(27, dtype=torch.float32).view(9, 3)
++        ids = torch.tensor([7] * 3 + [2] * 3 + [5] * 3)
++        mask = torch.tensor([1, 1, 1, 1, 0, 1, 1, 1, 1])
++        choices = [[0, 1, 2], [2, 1, 0], [1, 0, 2], [2, 1, 0]]
++        rows = list(map(list, zip(*choices))) * 2 + [[0], [1], [2]]
++        args = (coords, mask, ids, rows, False)
++        expected = _collect_residue_metadata(*args)
++        actual = _host_residue_metadata(*args)
++        self.assertEqual(expected[0], actual[0])
++        self.assertEqual(expected[-1], actual[-1])
++        for k in (1, 3):
++            self.assertEqual(len(expected[k]), len(actual[k]))
++            for old, new in zip(expected[k], actual[k]):
++                self.assertTrue(torch.equal(old, new))
++
++    def test_padded_selection(self):
++        gen = torch.Generator().manual_seed(917)
++        target = torch.randn(19, 3, generator=gen)
++        mask = torch.ones(19, dtype=torch.bool)
++        mask[10] = False
++        regions = [(0, 3), (5, 11), (13, 17)]
++        perms = [
++            torch.tensor([[0, 1, 2], [1, 0, 2]]),
++            torch.tensor([[0, 1, 2, 3, 4, 5], [1, 0, 2, 3, 4, 5]]),
++            torch.tensor([[0, 1, 2, 3], [2, 1, 0, 3], [0, 2, 1, 3]]),
++        ]
++        for batch in [(), (3,), (2, 3)]:
++            x = torch.randn(*batch, 19, 3, generator=gen)
++            ref = torch.arange(19).expand(*batch, 19).clone()
++            actual = ref.clone()
++            counts = torch.zeros(batch)
++            for (a, b), p in zip(regions, perms):
++                truth = target[a:b][p].expand(*batch, -1, -1, -1)
++                pred = x[..., a:b, :].unsqueeze(-3).expand_as(truth)
++                idx = rmsd(pred, truth, mask[a:b][p], reduce=False, eps=1e-8).argmin(-1)
++                ref[..., a:b] = p[idx] + a
++                counts += idx.ne(0)
++            changes = _packed_residue_assignments(
++                x, target, mask, regions, perms, {0: [0, 1, 2]}, actual, 1e-8
++            )
++            self.assertTrue(torch.equal(actual, ref))
++            self.assertTrue(torch.equal(changes.sum(-1), counts))
++
++
++if __name__ == "__main__":
++    unittest.main()
